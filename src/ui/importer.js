@@ -268,8 +268,11 @@ export function previewKeyedImport(base, tableId, plan, mapping, keyFields) {
       additions.push(cells);
     } else {
       const record = existing.get(key);
-      const updates = Object.fromEntries(Object.entries(cells).filter(([id, value]) =>
-        !keyFields.includes(id) && JSON.stringify(record.c[id]) !== JSON.stringify(value)));
+      const updates = Object.fromEntries(Object.entries(cells).filter(([id, value]) => {
+        if (keyFields.includes(id)) return false;
+        if (typeof value === 'boolean') return Boolean(record.c[id]) !== value;
+        return JSON.stringify(record.c[id]) !== JSON.stringify(value);
+      }));
       action = Object.keys(updates).length ? 'update' : 'unchanged';
       if (action === 'update') changes.push({ id: record.id, cells: updates });
     }

@@ -119,6 +119,20 @@ describe('import', () => {
     expect(table.record(first.id).c[office.id]).toBe(choice);
   });
 
+  it('does not rewrite cleared checkboxes or accept an impossible timestamp on a refresh', () => {
+    const source = planFromRows(parseCSV('Name,Complete,Recorded\nItem,yes,2026-02-27T08:00:00+09:00'));
+    const { doc, records } = baseFromPlan(source, 'Stock');
+    const base = new Base(doc, records);
+    const table = base.tableList()[0];
+    const mapping = table.fields.map((field) => field.id);
+    const keys = [table.primary.id];
+    const invalid = planFromRows(parseCSV('Name,Complete,Recorded\nItem,no,2026-02-30T08:00:00+09:00'));
+    expect(previewKeyedImport(base, table.id, invalid, mapping, keys).outcomes[0].reason).toBe('Invalid value for Recorded');
+    const refresh = planFromRows(parseCSV('Name,Complete,Recorded\nItem,no,2026-02-28T08:00:00+09:00'));
+    expect(applyKeyedImport(base, table.id, refresh, mapping, keys).update).toBe(1);
+    expect(applyKeyedImport(base, table.id, refresh, mapping, keys).unchanged).toBe(1);
+  });
+
   it('blocks duplicates, missing keys and invalid typed cells before changing any record', () => {
     const { doc, records } = baseFromPlan(planFromRows(parseCSV('Code,Qty\n019,1\n019,2\n020,3')), 'Stock');
     const base = new Base(doc, records);

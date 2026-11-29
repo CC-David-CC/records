@@ -270,6 +270,9 @@ export function parseDate(text, opts = {}) {
     return fromDate(d, opts.includeTime);
   }
   if (/^\d{4}-\d{2}-\d{2}T/.test(s)) {
+    const calendarDay = s.slice(0, 10);
+    const day = new Date(`${calendarDay}T00:00:00Z`);
+    if (Number.isNaN(day.getTime()) || day.toISOString().slice(0, 10) !== calendarDay) return null;
     const d = new Date(s);
     return Number.isNaN(d.getTime()) ? null : fromDate(d, opts.includeTime);
   }
