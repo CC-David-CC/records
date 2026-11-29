@@ -73,7 +73,7 @@ table{border-collapse:collapse;width:100%}th,td{border:1px solid #ccc;padding:4p
   setTimeout(() => win.print(), 200);
 }
 
-/** A whole base (schema, records, comments) as one JSON file. Attachments stay in the cloud. */
+/** A whole base (schema, records, comments) as one JSON file. Use the WebOS project format to keep attachments. */
 export function exportBaseJson(base) {
   const records = {};
   for (const t of base.tableList()) records[t.id] = [...t.records.values()];

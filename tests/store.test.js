@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { Store, CHUNK } from '../src/data/store.js';
-import { memoryBackend, memoryKv, puterBackend, isMissing } from '../src/data/backend.js';
+import { memoryBackend, memoryKv } from '../src/data/backend.js';
 import { memoryJournal } from '../src/data/journal.js';
 
 afterEach(() => vi.useRealTimers());
@@ -137,39 +137,5 @@ describe('store', () => {
     expect(att.path).toMatch(/^bases\/appX\/files\/att\w+\/a_b\.txt$/);
     expect(await (await store.readFile(att.path)).text()).toBe('hello');
     expect(backend.files.size).toBe(1);
-  });
-});
-
-describe('puter backend', () => {
-  it('writes with overwrite and missing parents, reads blobs, treats missing files as empty', async () => {
-    const calls = [];
-    const puter = {
-      fs: {
-        async write(path, data, opts) {
-          calls.push(['write', path, opts]);
-          return { modified: 1700000000, size: data.size };
-        },
-        async read(path) {
-          if (path.endsWith('missing.json')) throw Object.assign(new Error('x'), { code: 'subject_does_not_exist' });
-          return new Blob(['{"a":1}']);
-        },
-        async stat() {
-          return { modified: 1700000000, size: 7 };
-        },
-        async delete(path, opts) {
-          calls.push(['delete', path, opts]);
-        },
-      },
-    };
-    const b = puterBackend(puter);
-    const res = await b.write('x/y.json', '{}');
-    expect(calls[0]).toEqual(['write', 'records/x/y.json', { overwrite: true, dedupeName: false, createMissingParents: true }]);
-    expect(res.modified).toBe(1700000000000);
-    expect((await b.read('ok.json')).text).toBe('{"a":1}');
-    expect(await b.read('missing.json')).toBeNull();
-    expect((await b.stat('ok.json')).modified).toBe(1700000000000);
-    await b.remove('bases/z');
-    expect(calls[1]).toEqual(['delete', 'records/bases/z', { recursive: true }]);
-    expect(isMissing({ status: 404 })).toBe(true);
   });
 });

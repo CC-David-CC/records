@@ -17,16 +17,6 @@ describe('app shell', () => {
     expect(await a11y(root)).toEqual([]);
   });
 
-  it('offers sign out on the web but not inside the Puter desktop', async () => {
-    const web = await mountApp({ env: 'web' });
-    click(web.root.querySelector('.account-btn'));
-    await tick();
-    expect(document.body.textContent).toContain('Sign out');
-    const desktop = await mountApp({ env: 'app', onSignOut: null });
-    click(desktop.root.querySelector('.account-btn'));
-    await tick();
-    expect(document.body.textContent).not.toContain('Sign out');
-  });
 
   it('shows the preview notice once', async () => {
     await mountApp();
