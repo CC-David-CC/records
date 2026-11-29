@@ -89,11 +89,12 @@ export function renderToolbar(host, page, table, view) {
     rh.addEventListener('click', () => openMenu(rh, Object.entries(ROW_HEIGHTS).map(([k, v]) => ({ label: v.label, checked: (view.rowHeight || 'short') === k, radio: true, onSelect: () => update({ rowHeight: k }, 'Row height') })), { label: 'Row height' }));
     items.push(rh);
   }
-  const share = h('button.tool-btn', { type: 'button', 'aria-haspopup': 'menu', 'aria-label': 'Share', 'data-tip': 'Share' }, icon('share', 16), h('span.tool-label', 'Share'));
+  const shareLabel = page.app.env === 'webos' ? 'Export' : 'Share';
+  const share = h('button.tool-btn', { type: 'button', 'aria-haspopup': 'menu', 'aria-label': shareLabel, 'data-tip': shareLabel }, icon('share', 16), h('span.tool-label', shareLabel));
   share.addEventListener('click', () => openMenu(share, [
     { label: 'Download CSV', icon: 'download', description: 'The records and fields this view shows.', onSelect: () => exportCsv(base, table, view) },
     { label: 'Print view', icon: 'printer', onSelect: () => printView(base, table, view) },
-    { label: 'Copy link to this view', icon: 'link', description: 'Opens this view for you on any device.', onSelect: () => navigator.clipboard.writeText(location.href.split('#')[0] + `#/${page.baseId}/${table.id}/${view.id}`).then(() => toast('Link copied'), () => toast('Could not copy the link.', { error: true })) },
+    page.app.env !== 'webos' && { label: 'Copy link to this view', icon: 'link', description: 'Opens this view for you on any device.', onSelect: () => navigator.clipboard.writeText(location.href.split('#')[0] + `#/${page.baseId}/${table.id}/${view.id}`).then(() => toast('Link copied'), () => toast('Could not copy the link.', { error: true })) },
   ], { label: 'Share and export', width: 300 }));
   items.push(share);
   // An edit in an open panel redraws the toolbar: the panel stays with its button.

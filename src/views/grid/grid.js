@@ -1765,7 +1765,7 @@ export class GridView {
       !many ? { label: 'Insert record below', icon: 'insertBelow', hint: 'Shift+Enter', onSelect: () => this.insertRecord(rec.id) } : null,
       { label: many ? `Duplicate ${ids.length} records` : 'Duplicate record', icon: 'copy', onSelect: () => this.base.duplicateRecords(this.table.id, ids) },
       !many ? { label: 'Expand record', icon: 'expand', hint: 'Space', onSelect: () => this.page.openRecord(rec.id) } : null,
-      !many ? { label: 'Copy record link', icon: 'link', onSelect: () => copyText(recordUrl(this.page, rec.id), 'Link copied') } : null,
+      !many && this.page.app.env !== 'webos' ? { label: 'Copy record link', icon: 'link', onSelect: () => copyText(recordUrl(this.page, rec.id), 'Link copied') } : null,
       { type: 'sep' },
       multiCell ? { label: 'Clear selected cells', icon: 'x', onSelect: () => this.clearRange() } : null,
       { label: many ? `Delete ${ids.length} records` : 'Delete record', icon: 'trash', danger: true, onSelect: () => this.deleteRecords(ids) },

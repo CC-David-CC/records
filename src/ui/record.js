@@ -190,7 +190,7 @@ export function openRecordDialog(page, table, recordId, { list, onNavigate, onCl
 
   more.addEventListener('click', () => {
     openMenu(more, [
-      { label: 'Copy record link', icon: 'link', onSelect: () => copyText(recordUrl(page, recId), 'Link copied') },
+      page.app.env !== 'webos' && { label: 'Copy record link', icon: 'link', onSelect: () => copyText(recordUrl(page, recId), 'Link copied') },
       { label: 'Duplicate record', icon: 'copy', onSelect: () => {
         const [id] = base.duplicateRecords(table.id, [recId]);
         if (id) show(id);
