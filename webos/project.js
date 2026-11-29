@@ -38,6 +38,51 @@ function attachmentPaths(doc, records) {
   return paths;
 }
 
+function validateLinks(doc, records) {
+  const rowsByTable = new Map(doc.tables.map((table) => [
+    table.id, new Set(records[table.id].map((row) => row.id)),
+  ]));
+  const fieldsByTable = new Map(doc.tables.map((table) => [
+    table.id, new Map(table.fields.map((field) => [field.id, field])),
+  ]));
+  const adjacency = new Map();
+  for (const table of doc.tables) {
+    const links = table.fields.filter((field) => field.type === 'link');
+    if (!links.length) continue;
+    const tableLinks = new Map();
+    adjacency.set(table.id, tableLinks);
+    for (const field of links) {
+      const { tableId, inverseId, single } = field.options || {};
+      const targets = rowsByTable.get(tableId);
+      if (tableId != null) requireValue(targets);
+      if (inverseId != null) {
+        const inverse = fieldsByTable.get(tableId)?.get(inverseId);
+        requireValue(inverse?.type === 'link' && inverse.options?.tableId === table.id && inverse.options?.inverseId === field.id);
+      }
+      const byRow = new Map();
+      tableLinks.set(field.id, byRow);
+      for (const row of records[table.id]) {
+        const value = row.c[field.id];
+        if (value == null || (Array.isArray(value) && value.length === 0)) continue;
+        requireValue(Array.isArray(value) && targets && (!single || value.length <= 1));
+        const ids = new Set(value);
+        requireValue(ids.size === value.length && value.every((id) => targets.has(id)));
+        if (inverseId != null) byRow.set(row.id, ids);
+      }
+    }
+  }
+  for (const [tableId, links] of adjacency) {
+    for (const [fieldId, rows] of links) {
+      if (!rows.size) continue;
+      const { tableId: targetId, inverseId } = fieldsByTable.get(tableId).get(fieldId).options;
+      const inverse = adjacency.get(targetId).get(inverseId);
+      for (const [rowId, targets] of rows) {
+        for (const target of targets) requireValue(inverse.get(target)?.has(rowId));
+      }
+    }
+  }
+}
+
 export function decodeProject(bytes) {
   const data = JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes));
   requireValue(data?.format === 'records-base' && data.version === 1 && data.doc?.v === 1 &&
@@ -54,6 +99,7 @@ export function decodeProject(bytes) {
     ids(rows,'rec');
     requireValue(rows.every(r => object(r.c) && Number.isFinite(r.o)));
   }
+  validateLinks(data.doc, data.records);
   const paths = attachmentPaths(data.doc,data.records);
   requireValue(Object.keys(data.attachments).length === paths.size);
   const blobs = new Map();

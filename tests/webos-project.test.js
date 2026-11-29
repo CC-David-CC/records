@@ -15,3 +15,26 @@ test('rejects a different schema, duplicate table, missing data or unreferenced 
   }
   expect(decodeProject(bytes).doc).toEqual(base.doc);
 });
+
+
+test('round trips reciprocal links and rejects missing targets or missing reverse links', async () => {
+  const base = new Base(makeBaseDoc());
+  const main = base.tableList()[0];
+  const other = base.addTable('Suppliers');
+  const source = base.createRecords(main.id, [{ [main.primary.id]: 'Gasket' }])[0];
+  const target = base.createRecords(other, [{}])[0];
+  const link = base.addField(main.id, { name: 'Supplier', type: 'link', options: { tableId: other } });
+  base.setCell(main.id, source, link, [target]);
+  const bytes = await encodeProject(base, {});
+  const original = decodeProject(bytes);
+  const inverse = main.field(link).options.inverseId;
+  expect(original.records[other].find((row) => row.id === target).c[inverse]).toEqual([source]);
+  for (const change of [
+    (data) => { data.records[other] = []; },
+    (data) => { delete data.records[other].find((row) => row.id === target).c[inverse]; },
+  ]) {
+    const invalid = JSON.parse(new TextDecoder().decode(bytes));
+    change(invalid);
+    expect(() => decodeProject(new TextEncoder().encode(JSON.stringify(invalid)))).toThrow(/Invalid Records project/);
+  }
+});

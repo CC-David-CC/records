@@ -40,6 +40,17 @@ describe('import', () => {
     expect(inferType(['2026-01-02 9:00', '1/3/2026 2:30pm', 'Jan 5, 2026']).type).toBe('date');
   });
 
+  it('imports explicit offsets as UTC instants and keeps unlike currency symbols as text', () => {
+    expect(inferType(['2026-11-01T08:00:00+09:00', '2026-10-31T16:00:00-07:00'])).toEqual({ type: 'date', options: { includeTime: true } });
+    expect(inferType(['$10.50', '¥14500']).type).toBe('text');
+    const plan = planFromRows(parseCSV('Name,Recorded\nTokyo,2026-11-01T08:00:00+09:00\nLA,2026-10-31T16:00:00-07:00'));
+    const { doc, records } = baseFromPlan(plan, 'Regional');
+    const table = new Base(doc, records).tableList()[0];
+    expect(table.ordered().map((record) => record.c[table.fieldByName('Recorded').id])).toEqual([
+      '2026-10-31T23:00:00.000Z', '2026-10-31T23:00:00.000Z',
+    ]);
+  });
+
   it('builds a base from a CSV file', () => {
     const csv = 'Name,Qty,Color,When\nWidget,3,red,2026-01-02\nGadget,5,blue,2026-02-03\nGizmo,,red,\nThing,1,blue,2026-04-05\n';
     const plan = planFromRows(parseCSV(csv), { name: 'Stock' });
@@ -90,6 +101,22 @@ describe('import', () => {
     base.undo();
     expect(table.records.size).toBe(2);
     expect(table.record(tokyo.id).c[qty]).toBe(3);
+  });
+
+  it('matches a composite key with an office choice by name and preserves each choice id', () => {
+    const initial = planFromRows(parseCSV('Name,Office,Code,Qty\nDriver,Tokyo,010,3\nSpanner,LA,010,11\nBolt,Tokyo,011,7\nPlate,LA,011,4'));
+    const { doc, records } = baseFromPlan(initial, 'Stock');
+    const base = new Base(doc, records);
+    const table = base.tableList()[0];
+    const office = table.fieldByName('Office');
+    const code = table.fieldByName('Code');
+    expect(office.type).toBe('singleSelect');
+    const first = table.ordered()[0];
+    const choice = first.c[office.id];
+    const refresh = planFromRows(parseCSV('Office,Code,Qty\nTOKYO,010,5\nLA,010,11'));
+    const mapping = [office.id, code.id, table.fieldByName('Qty').id];
+    expect(applyKeyedImport(base, table.id, refresh, mapping, [office.id, code.id])).toEqual({ add: 0, update: 1, unchanged: 1, blocked: 0 });
+    expect(table.record(first.id).c[office.id]).toBe(choice);
   });
 
   it('blocks duplicates, missing keys and invalid typed cells before changing any record', () => {

@@ -25,7 +25,9 @@ export function inferType(values) {
   if (all(/^[-+]?\d+(\.\d+)?%$/)) return { type: 'percent', options: { precision: Math.max(0, ...vals.map((v) => (v.split('.')[1] || '').replace('%', '').length)) } };
   // Commas only group thousands here too: "\u20ac1,50" is a decimal comma.
   if (all(/^-?[$\u20ac\u00a3\u00a5]\s?-?(?:\d{1,3}(?:,\d{3})+|\d+)(\.\d+)?$/)) {
-    const symbol = vals[0].replace(/^-/, '')[0];
+    const symbols = new Set(vals.map((value) => value.replace(/^-/, '')[0]));
+    if (symbols.size !== 1) return { type: 'text' };
+    const [symbol] = symbols;
     return { type: 'currency', options: { symbol, precision: Math.max(0, ...vals.map((v) => (v.split('.')[1] || '').length)) } };
   }
   // Commas only as thousands separators: "1,5" (a decimal comma) is not 15.
@@ -45,7 +47,9 @@ export function inferType(values) {
   // A date needs a date part: times alone ("9:00") are not today's date. It
   // needs a year or a month name too: "1/2" is a fraction, "3-5" a range.
   const datePart = (v) => /\d{4}|^\d{1,2}[/.-]\d{1,2}[/.-]\d{2}\b|[A-Za-z]{3}/.test(v) && /\d[/.-]\d|[A-Za-z]{3}/.test(v);
-  if (vals.every((v) => datePart(v) && /^[\d\s/.\-:,apmAPMTZ]+$|^[A-Za-z]{3,9}\.? \d{1,2},? \d{4}/.test(v) && parseDate(v, { includeTime: true }))) {
+  const timestampWithOffset = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:\d{2})$/i;
+  const ordinaryDate = /^(?:[\d\s/.\-:,apmAPMTZ]+|[A-Za-z]{3,9}\.? \d{1,2},? \d{4}.*)$/;
+  if (vals.every((v) => (timestampWithOffset.test(v) || (datePart(v) && ordinaryDate.test(v))) && parseDate(v, { includeTime: true }))) {
     const withTime = vals.some((v) => /\d:\d/.test(v));
     return { type: 'date', options: { includeTime: withTime } };
   }
@@ -199,7 +203,7 @@ export function appendPlan(base, tableId, plan, mapping) {
   }, 'Import');
 }
 
-const KEYED_FIELD_TYPES = new Set(['text', 'barcode', 'email']);
+const KEYED_FIELD_TYPES = new Set(['text', 'barcode', 'email', 'singleSelect']);
 const CHECKBOX_INPUT = /^(true|false|yes|no|y|n|checked|unchecked|x|1|0|on|off|done|v)$/i;
 
 function keyFor(values) {
@@ -218,16 +222,24 @@ export function previewKeyedImport(base, tableId, plan, mapping, keyFields) {
   }
   if (!keyFields.length || new Set(keyFields).size !== keyFields.length ||
       keyFields.some((id) => !targetIds.includes(id) || !KEYED_FIELD_TYPES.has(table.field(id).type))) {
-    throw new Error('Choose at least one mapped text, barcode or email field as the match key.');
+    throw new Error('Choose a mapped text, barcode, email or single select field as the match key.');
   }
-  const indexes = keyFields.map((id) => fields.findIndex((field) => field?.id === id));
+  const keysByField = keyFields.map((id) => {
+    const index = fields.findIndex((field) => field?.id === id);
+    const field = fields[index];
+    const choices = field.type === 'singleSelect'
+      ? new Map((field.options.choices || []).map((choice) => [choice.id, choice.name.trim().toLowerCase()]))
+      : null;
+    return { id, index, choices };
+  });
   const existing = new Map();
   for (const record of table.records.values()) {
-    const key = keyFor(keyFields.map((id) => record.c[id]));
+    const key = keyFor(keysByField.map(({ id, choices }) => choices ? choices.get(record.c[id]) : record.c[id]));
     if (key !== null) existing.set(key, existing.has(key) ? null : record);
   }
 
-  const keys = plan.rows.map((row) => keyFor(indexes.map((index) => row[index])));
+  const keys = plan.rows.map((row) => keyFor(keysByField.map(({ index, choices }) =>
+    choices ? String(row[index] ?? '').trim().toLowerCase() : row[index])));
   const incoming = new Map();
   for (const key of keys) if (key !== null) incoming.set(key, (incoming.get(key) || 0) + 1);
 
