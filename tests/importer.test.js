@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { inferType, planFromRows, baseFromPlan, addTableFromPlan, appendPlan } from '../src/ui/importer.js';
+import { inferType, planFromRows, baseFromPlan, addTableFromPlan, appendPlan, previewKeyedImport, applyKeyedImport } from '../src/ui/importer.js';
 import { parseCSV } from '../src/lib/csv.js';
 import { Base } from '../src/data/base.js';
 
@@ -70,4 +70,41 @@ describe('import', () => {
     base.undo();
     expect(t.records.size).toBe(4);
   });
+  it('plans a composite-key refresh, preserves record identities and undoes it as one action', () => {
+    const { doc, records } = baseFromPlan(planFromRows(parseCSV('Office,Code,Name,Qty,Notes\nTokyo,010,Driver,3,Keep this\nLA,010,Spanner,11,Existing')), 'Stock');
+    const base = new Base(doc, records);
+    const table = base.tableList()[0];
+    const key = ['Office', 'Code'].map((name) => table.fieldByName(name).id);
+    const mapping = table.fields.map((field) => field.id);
+    const note = table.fieldByName('Notes').id;
+    const qty = table.fieldByName('Qty').id;
+    const [tokyo, la] = table.ordered();
+    const plan = planFromRows(parseCSV('Office,Code,Name,Qty,Notes\nTokyo,010,Driver,5,\nLA,010,Spanner,11,\nParis,031,Tester,9,New'));
+    expect(previewKeyedImport(base, table.id, plan, mapping, key).totals).toEqual({ add: 1, update: 1, unchanged: 1, blocked: 0 });
+    expect(table.record(tokyo.id).c[qty]).toBe(3);
+    applyKeyedImport(base, table.id, plan, mapping, key);
+    expect(table.record(tokyo.id).c[qty]).toBe(5);
+    expect(table.record(tokyo.id).c[note]).toBe('Keep this');
+    expect(table.record(la.id).c[qty]).toBe(11);
+    expect(applyKeyedImport(base, table.id, plan, mapping, key)).toEqual({ add: 0, update: 0, unchanged: 3, blocked: 0 });
+    base.undo();
+    expect(table.records.size).toBe(2);
+    expect(table.record(tokyo.id).c[qty]).toBe(3);
+  });
+
+  it('blocks duplicates, missing keys and invalid typed cells before changing any record', () => {
+    const { doc, records } = baseFromPlan(planFromRows(parseCSV('Code,Qty\n019,1\n019,2\n020,3')), 'Stock');
+    const base = new Base(doc, records);
+    const table = base.tableList()[0];
+    const mapping = table.fields.map((field) => field.id);
+    const plan = planFromRows(parseCSV('Code,Qty\n019,3\n023,1\n023,2\n,8\n020,no\n025,10'));
+    const preview = previewKeyedImport(base, table.id, plan, mapping, [table.primary.id]);
+    expect(preview.outcomes.map((row) => row.reason)).toEqual([
+      'Duplicate key in table', 'Duplicate key in CSV', 'Duplicate key in CSV', 'Blank match key', 'Invalid value for Qty', '',
+    ]);
+    expect(() => applyKeyedImport(base, table.id, plan, mapping, [table.primary.id])).toThrow(/Resolve/);
+    expect(table.records.size).toBe(3);
+    expect(base.canUndo()).toBe(false);
+  });
+
 });

@@ -15,7 +15,7 @@ import { appearancePicker } from './home.js';
 import { VIEW_TYPES, VIEW_ORDER } from '../data/views.js';
 import { renderToolbar } from './toolbar.js';
 import { openRecordDialog } from './record.js';
-import { importFileDialog, addTableFromPlan, appendPlan } from './importer.js';
+import { importFileDialog, addTableFromPlan, appendPlan, applyKeyedImport } from './importer.js';
 import { exportCsv, printView, exportBaseJson } from './exporter.js';
 import { openQuickSearch } from './search.js';
 import { GridView } from '../views/grid/grid.js';
@@ -585,12 +585,20 @@ export class BasePage {
   importInto(table) {
     importFileDialog({
       mode: 'append',
+      base: this.base,
       table,
-      onDone: ({ plan, mapping }) => {
-        const n = appendPlan(this.base, table.id, plan, mapping);
-        toast(`Added ${n} record${n === 1 ? '' : 's'} to ${table.name}`);
-      },
+      onDone: (imported) => this.applyTableImport(imported),
     });
+  }
+
+  applyTableImport({ table, plan, mapping, keyFields }) {
+    if (keyFields.length) {
+      const totals = applyKeyedImport(this.base, table.id, plan, mapping, keyFields);
+      toast(`Added ${totals.add}, updated ${totals.update}, unchanged ${totals.unchanged}.`);
+      return;
+    }
+    const count = appendPlan(this.base, table.id, plan, mapping);
+    toast(`Added ${count} record${count === 1 ? '' : 's'} to ${table.name}`);
   }
 
   openTableMenu(anchor, t) {

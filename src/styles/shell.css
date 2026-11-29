@@ -481,6 +481,18 @@
   flex: none;
 }
 
+.import-keys {
+  min-width: 0;
+  margin: 16px 0 0;
+  padding: 8px 12px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+
+.import-keys .check {
+  margin: 8px 16px 0 0;
+}
+
 .import-preview {
   overflow: auto;
   border: 1px solid var(--border);

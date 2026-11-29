@@ -199,6 +199,90 @@ export function appendPlan(base, tableId, plan, mapping) {
   }, 'Import');
 }
 
+const KEYED_FIELD_TYPES = new Set(['text', 'barcode', 'email']);
+const CHECKBOX_INPUT = /^(true|false|yes|no|y|n|checked|unchecked|x|1|0|on|off|done|v)$/i;
+
+function keyFor(values) {
+  const parts = values.map((value) => String(value ?? '').trim());
+  return parts.some((value) => !value) ? null : JSON.stringify(parts);
+}
+
+/** Plan a repeat import without changing the table. Blank cells retain existing values. */
+export function previewKeyedImport(base, tableId, plan, mapping, keyFields) {
+  const table = base.table(tableId);
+  const fields = plan.columns.map((_, index) => mapping[index] ? table.field(mapping[index]) : null);
+  const targetIds = fields.filter(Boolean).map((field) => field.id);
+  if (new Set(targetIds).size !== targetIds.length) throw new Error('Map each destination field to only one CSV column.');
+  if (fields.some((field) => field && (TYPES[field.type].computed || ['autonumber', 'attachment', 'link'].includes(field.type)))) {
+    throw new Error('Leave links, attachments and calculated fields unmapped when updating by key.');
+  }
+  if (!keyFields.length || new Set(keyFields).size !== keyFields.length ||
+      keyFields.some((id) => !targetIds.includes(id) || !KEYED_FIELD_TYPES.has(table.field(id).type))) {
+    throw new Error('Choose at least one mapped text, barcode or email field as the match key.');
+  }
+  const indexes = keyFields.map((id) => fields.findIndex((field) => field?.id === id));
+  const existing = new Map();
+  for (const record of table.records.values()) {
+    const key = keyFor(keyFields.map((id) => record.c[id]));
+    if (key !== null) existing.set(key, existing.has(key) ? null : record);
+  }
+
+  const keys = plan.rows.map((row) => keyFor(indexes.map((index) => row[index])));
+  const incoming = new Map();
+  for (const key of keys) if (key !== null) incoming.set(key, (incoming.get(key) || 0) + 1);
+
+  const working = fields.map((field) => field ? { ...field, options: structuredClone(field.options) } : null);
+  const contexts = parseContexts(base, working);
+  const columns = { columns: plan.columns.map((column, index) => ({ ...column, include: !!working[index] })) };
+  const additions = [];
+  const changes = [];
+  const totals = { add: 0, update: 0, unchanged: 0, blocked: 0 };
+  const outcomes = plan.rows.map((row, index) => {
+    const key = keys[index];
+    let reason = '';
+    if (key === null) reason = 'Blank match key';
+    else if (incoming.get(key) > 1) reason = 'Duplicate key in CSV';
+    else if (existing.get(key) === null) reason = 'Duplicate key in table';
+    const cells = reason ? {} : cellsFor(working, contexts, row, columns);
+    if (!reason) {
+      const invalid = fields.find((field, column) => field && String(row[column] ?? '').trim() &&
+        (cells[field.id] === undefined || (field.type === 'checkbox' && !CHECKBOX_INPUT.test(String(row[column]).trim()))));
+      if (invalid) reason = `Invalid value for ${invalid.name}`;
+    }
+    let action;
+    if (reason) action = 'blocked';
+    else if (!existing.has(key)) {
+      action = 'add';
+      additions.push(cells);
+    } else {
+      const record = existing.get(key);
+      const updates = Object.fromEntries(Object.entries(cells).filter(([id, value]) =>
+        !keyFields.includes(id) && JSON.stringify(record.c[id]) !== JSON.stringify(value)));
+      action = Object.keys(updates).length ? 'update' : 'unchanged';
+      if (action === 'update') changes.push({ id: record.id, cells: updates });
+    }
+    totals[action]++;
+    return { action, reason };
+  });
+  const options = working.filter((field) => field?.options?.choices &&
+    JSON.stringify(field.options.choices) !== JSON.stringify(table.field(field.id).options.choices));
+  return { totals, outcomes, additions, changes, options };
+}
+
+/** Recheck the current table and apply a valid keyed refresh in one undo step. */
+export function applyKeyedImport(base, tableId, plan, mapping, keyFields) {
+  const preview = previewKeyedImport(base, tableId, plan, mapping, keyFields);
+  if (preview.totals.blocked) throw new Error('Resolve blank, duplicate or invalid rows before importing.');
+  base.transact(() => {
+    for (const field of preview.options) {
+      base.apply({ t: 'field.set', table: tableId, id: field.id, patch: { options: field.options } });
+    }
+    if (preview.additions.length) base.createRecords(tableId, preview.additions);
+    if (preview.changes.length) base.setCells(tableId, preview.changes);
+  }, 'Update records from CSV');
+  return preview.totals;
+}
+
 /** Build a whole base document from a plan (for "import into a new base"). */
 export function baseFromPlan(plan, name) {
   const doc = { v: 1, id: newId('app'), name, color: 'green', icon: 'table', tables: [] };
@@ -245,7 +329,7 @@ export function decodeText(buffer) {
  * The import flow. mode: 'base' (new base), 'table' (new table in a base) or
  * 'append' (rows into table). onDone receives { name, plan, doc?, records?, mapping? }.
  */
-export async function importFileDialog({ onDone, mode = 'base', table = null, file = null }) {
+export async function importFileDialog({ onDone, mode = 'base', base = null, table = null, file = null, targets = null }) {
   file = file || (await pickFile());
   if (!file) return;
   let text;
@@ -267,20 +351,105 @@ export async function importFileDialog({ onDone, mode = 'base', table = null, fi
   const headerToggle = h('input.switch', { type: 'checkbox', role: 'switch', checked: true, 'aria-label': 'First row has field names' });
   const cols = h('div.import-cols');
   const preview = h('div.import-preview');
-  const mapping = [];
-  if (mode === 'append') {
-    plan.columns.forEach((c, i) => {
-      mapping[i] = table.fieldByName(c.name)?.id || '';
+  let mapping = [];
+  const keyFields = new Set();
+  const keyChoices = h('fieldset.import-keys', { hidden: true });
+  const summary = h('p.field-hint', { role: 'status' });
+  const error = h('p.field-error', { role: 'alert', hidden: true });
+  const destination = targets && h('select.select', { 'aria-label': 'Import destination' },
+    h('option', { value: '' }, 'New table'),
+    ...targets.map((target) => h('option', { value: target.id }, target.name)));
+  const strategy = h('select.select', { 'aria-label': 'Import mode' },
+    h('option', { value: 'append' }, 'Add all rows'),
+    h('option', { value: 'keyed' }, 'Update by matching keys'));
+  const nameRow = h('div.form-row', h('label.field-label', mode === 'base' ? 'Base name' : 'Table name'), nameInput);
+  const strategyRow = h('label.form-row', h('span.field-label', 'Import mode'), strategy);
+  const fieldsHeading = h('h3.import-sub');
+  let result = null;
+  let importAction;
+  const keyed = () => mode === 'append' && strategy.value === 'keyed';
+  const canMap = (field) => field && !TYPES[field.type].computed &&
+    !['autonumber', 'attachment'].includes(field.type) && (!keyed() || field.type !== 'link');
+
+  function resetMapping() {
+    mapping = plan.columns.map((column) => {
+      const field = table?.fieldByName(column.name);
+      return canMap(field) ? field.id : '';
     });
+    keyFields.clear();
   }
 
+  function renderChoices() {
+    const available = table?.fields.filter((field) => mapping.includes(field.id) && KEYED_FIELD_TYPES.has(field.type)) || [];
+    for (const id of keyFields) if (!available.some((field) => field.id === id)) keyFields.delete(id);
+    keyChoices.hidden = !keyed();
+    if (!keyed()) return;
+    keyChoices.replaceChildren(h('legend.field-label', 'Match keys'),
+      h('p.field-hint', 'Choose one or more columns that identify a row. Blank values keep existing cells.'),
+      ...available.map((field) => h('label.check',
+        h('input', { type: 'checkbox', checked: keyFields.has(field.id), onchange: (event) => {
+          if (event.target.checked) keyFields.add(field.id);
+          else keyFields.delete(field.id);
+          renderPreview();
+        } }), h('span', field.name))));
+  }
+
+  function renderPreview() {
+    result = null;
+    error.hidden = true;
+    if (keyed() && keyFields.size) {
+      try {
+        result = previewKeyedImport(base, table.id, plan, mapping, [...keyFields]);
+      } catch (cause) {
+        error.textContent = cause.message;
+        error.hidden = false;
+      }
+    }
+    const totals = result?.totals;
+    summary.textContent = totals
+      ? `${totals.add} to add, ${totals.update} to update, ${totals.unchanged} unchanged, ${totals.blocked} blocked.`
+      : keyed() && !keyFields.size ? 'Choose a match key to check this import.' : '';
+    if (importAction?.el) importAction.el.disabled = keyed() && (!result || !!totals.blocked);
+    const sample = plan.rows.slice(0, 5).map((_, index) => index);
+    if (result?.totals.blocked) {
+      for (let index = 5; index < result.outcomes.length && sample.length < 20; index++) {
+        if (result.outcomes[index].action === 'blocked') sample.push(index);
+      }
+    }
+    preview.replaceChildren(h('table.import-table',
+      h('thead', h('tr', keyed() ? h('th', { scope: 'col' }, 'Result') : null,
+        plan.columns.map((column) => h('th', { scope: 'col' }, column.name)))),
+      h('tbody', sample.map((index) => {
+        const outcome = result?.outcomes[index];
+        const labels = { add: 'Add', update: 'Update', unchanged: 'Unchanged' };
+        return h('tr', keyed() ? h('td', outcome?.reason || labels[outcome?.action] || '') : null,
+          plan.columns.map((_, column) => h('td', String(plan.rows[index][column] ?? ''))));
+      }))));
+  }
+
+  destination?.addEventListener('change', () => {
+    table = targets.find((target) => target.id === destination.value) || null;
+    mode = table ? 'append' : 'table';
+    resetMapping();
+    renderCols();
+  });
+
+  if (mode === 'append') resetMapping();
+  strategy.addEventListener('change', () => {
+    mapping = mapping.map((id) => canMap(table.field(id)) ? id : '');
+    renderCols();
+  });
+
   const renderCols = () => {
+    nameRow.hidden = mode === 'append';
+    strategyRow.hidden = mode !== 'append';
+    fieldsHeading.textContent = mode === 'append' ? 'Match columns to fields' : 'Fields';
     cols.replaceChildren(
       ...plan.columns.map((c, i) => {
         if (mode === 'append') {
-          const select = h('select.select', { 'aria-label': `Field for column ${c.name}`, onchange: () => (mapping[i] = select.value) },
+          const select = h('select.select', { 'aria-label': `Field for column ${c.name}`, onchange: () => { mapping[i] = select.value; renderChoices(); renderPreview(); } },
             h('option', { value: '' }, "Don't import"),
-            table.fields.filter((f) => !TYPES[f.type].computed && f.type !== 'autonumber' && f.type !== 'attachment').map((f) => h('option', { value: f.id, selected: mapping[i] === f.id }, f.name)));
+            table.fields.filter(canMap).map((f) => h('option', { value: f.id, selected: mapping[i] === f.id }, f.name)));
           return h('div.import-col', h('span.import-col-name', c.name), icon('arrowRight', 14), select);
         }
         const select = h('select.select', { 'aria-label': `Type for ${c.name}`, onchange: () => {
@@ -292,47 +461,49 @@ export async function importFileDialog({ onDone, mode = 'base', table = null, fi
         return h('div.import-col', h('label.check', include, h('span.import-col-name', c.name)), select);
       }),
     );
-    const sample = plan.rows.slice(0, 5);
-    preview.replaceChildren(
-      h('table.import-table', h('thead', h('tr', plan.columns.map((c) => h('th', { scope: 'col' }, c.name)))), h('tbody', sample.map((r) => h('tr', plan.columns.map((_, i) => h('td', String(r[i] ?? '')))))),
-      ),
-    );
+    renderChoices();
+    renderPreview();
   };
   headerToggle.addEventListener('change', () => {
     header = headerToggle.checked;
     plan = planFromRows(rows, { header, name: nameInput.value });
+    if (mode === 'append') resetMapping();
     renderCols();
   });
+  importAction = {
+    label: 'Import',
+    primary: true,
+    onClick: async () => {
+      plan.name = nameInput.value.trim() || baseName;
+      try {
+        if (mode === 'base') await onDone({ name: plan.name, plan, ...baseFromPlan(plan, plan.name) });
+        else await onDone({ name: plan.name, plan, table, mapping, keyFields: keyed() ? [...keyFields] : [] });
+      } catch (cause) {
+        error.textContent = keyed() ? cause.message : 'The import did not finish. Check the file and try again.';
+        error.hidden = false;
+        return false;
+      }
+    },
+  };
   renderCols();
   openDialog({
-    title: mode === 'append' ? `Import into ${table.name}` : mode === 'table' ? 'Import a table' : 'Import a spreadsheet',
+    title: targets ? 'Import CSV or TSV' : mode === 'append' ? `Import into ${table.name}` : mode === 'table' ? 'Import a table' : 'Import a spreadsheet',
     className: 'wide',
     body: h(
       'div.import',
-      mode === 'append' ? null : h('div.form-row', h('label.field-label', mode === 'base' ? 'Base name' : 'Table name'), nameInput),
+      destination ? h('label.form-row', h('span.field-label', 'Import destination'), destination) : null,
+      nameRow,
+      strategyRow,
       h('label.switch-row', headerToggle, h('span.grow', 'First row has field names')),
       h('p.field-hint', `${plan.rows.length} row${plan.rows.length === 1 ? '' : 's'} and ${plan.columns.length} column${plan.columns.length === 1 ? '' : 's'} found in ${file.name}.`),
-      h('h3.import-sub', mode === 'append' ? 'Match columns to fields' : 'Fields'),
+      fieldsHeading,
       cols,
+      keyChoices,
       h('h3.import-sub', 'Preview'),
+      summary,
+      error,
       preview,
     ),
-    actions: [
-      { label: 'Cancel' },
-      {
-        label: 'Import',
-        primary: true,
-        onClick: async () => {
-          plan.name = nameInput.value.trim() || baseName;
-          try {
-            if (mode === 'base') await onDone({ name: plan.name, plan, ...baseFromPlan(plan, plan.name) });
-            else await onDone({ name: plan.name, plan, mapping });
-          } catch (err) {
-            console.error(err);
-            toast('The import did not finish. Check the file and try again.', { error: true });
-          }
-        },
-      },
-    ],
+    actions: [{ label: 'Cancel' }, importAction],
   });
 }

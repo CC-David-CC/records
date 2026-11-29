@@ -57,10 +57,19 @@ window.webosProject = {
     return cleanVersion === page.base.version;
   },
   async import_file(name, bytes) {
-    await importFileDialog({file:new File([bytes],name),mode:'table',onDone:({plan}) => {
-      const table = addTableFromPlan(page.base,plan);
-      page.go(table);
-    }});
+    const editorPage = page;
+    await importFileDialog({
+      file: new File([bytes], name), mode: 'table', base: editorPage.base, targets: editorPage.base.tableList(),
+      onDone: (imported) => {
+        if (page !== editorPage) throw new Error('The open project changed.');
+        if (imported.table) {
+          editorPage.applyTableImport(imported);
+          editorPage.go(imported.table.id);
+        } else {
+          editorPage.go(addTableFromPlan(editorPage.base, imported.plan));
+        }
+      },
+    });
     return true;
   },
   take_file_request() { const next = request; request = null; return next; },
