@@ -3,6 +3,13 @@
  * per table). The theme has its own key so index.html can apply it before
  * the first paint. Nothing here is content.
  */
+let ephemeral;
+export function useWindowPreferences() {
+  const values = new Map();
+  ephemeral = { getItem: key => values.get(key), setItem: (key,value) => values.set(key,value), removeItem: key => values.delete(key) };
+  cache = null;
+}
+const storage = () => ephemeral || localStorage;
 const KEY = 'records:prefs';
 const THEME_KEY = 'records:theme';
 const DEFAULTS = { sidebarOpen: true, homeLayout: 'grid', homeSort: 'opened', lastViews: {}, lastTables: {}, noticeSeen: false };
@@ -12,7 +19,7 @@ let cache = null;
 export function prefs() {
   if (cache) return cache;
   try {
-    cache = { ...DEFAULTS, ...JSON.parse(localStorage.getItem(KEY) || '{}') };
+    cache = { ...DEFAULTS, ...JSON.parse(storage().getItem(KEY) || '{}') };
   } catch {
     cache = { ...DEFAULTS };
   }
@@ -22,7 +29,7 @@ export function prefs() {
 export function setPref(key, value) {
   prefs()[key] = value;
   try {
-    localStorage.setItem(KEY, JSON.stringify(cache));
+    storage().setItem(KEY, JSON.stringify(cache));
   } catch {
     /* private mode or full storage: preferences just do not persist */
   }
@@ -36,7 +43,7 @@ export const THEMES = ['system', 'light', 'dark'];
 
 export function getTheme() {
   try {
-    const t = localStorage.getItem(THEME_KEY);
+    const t = storage().getItem(THEME_KEY);
     return THEMES.includes(t) ? t : 'system';
   } catch {
     return 'system';
@@ -65,8 +72,8 @@ export function applyTheme(theme = getTheme()) {
 export function setTheme(theme) {
   if (!THEMES.includes(theme)) theme = 'system';
   try {
-    if (theme === 'system') localStorage.removeItem(THEME_KEY);
-    else localStorage.setItem(THEME_KEY, theme);
+    if (theme === 'system') storage().removeItem(THEME_KEY);
+    else storage().setItem(THEME_KEY, theme);
   } catch {
     /* ignore */
   }

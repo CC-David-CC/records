@@ -196,13 +196,17 @@ export class BasePage {
     // Quick search is the way to other tables, records and bases on phones too.
     const searchBtn = h('button.icon-btn', { type: 'button', 'aria-label': 'Quick search', 'data-tip': 'Quick search', 'data-kbd': `${modLabel()}K`, onclick: () => this.quickSearch() }, icon('search', 16));
     const help = h('button.icon-btn.hide-phone', { type: 'button', 'aria-label': 'Keyboard shortcuts', 'data-tip': 'Keyboard shortcuts', 'data-kbd': '?', onclick: () => this.app.showShortcuts() }, icon('help', 16));
-    this.topbar.replaceChildren(h('h1.sr-only', b.name), home, title, this.statusEl, h('div.grow'), h('div.topbar-actions', this.undoBtn, this.redoBtn, searchBtn, help), this.app.accountButton());
+    this.topbar.replaceChildren(h('h1.sr-only', b.name), this.app.env === 'webos' ? '' : home, title, this.statusEl, h('div.grow'), h('div.topbar-actions', this.undoBtn, this.redoBtn, searchBtn, help), this.app.accountButton());
     this.renderStatus();
     this.renderUndo();
   }
 
   renderStatus() {
     if (!this.statusEl) return;
+    if (this.app.env === 'webos') {
+      this.statusEl.textContent = this.app.isDirty() ? 'Unsaved changes' : '';
+      return;
+    }
     const s = this.session.status;
     const map = {
       saved: ['cloudCheck', 'All changes saved'],
@@ -751,6 +755,7 @@ export class BasePage {
       { label: 'Change color and icon', icon: 'palette', onSelect: () => {
         openPopover(anchor, appearancePicker(b, (patch) => this.base.apply({ t: 'base.set', patch }, { label: 'Change base appearance' })), { className: 'padded', label: 'Color and icon' });
       } },
+      ...(this.app.env === 'webos' ? [] : [
       { label: 'Duplicate base', icon: 'copy', onSelect: async () => {
         await this.session.flush().catch(() => {});
         try {
@@ -770,6 +775,7 @@ export class BasePage {
         this.app.navigate('');
         toast(`Moved ${b.name} to the trash`, { action: { label: 'Undo', onClick: () => this.store.restoreBase(this.baseId) } });
       } },
+      ]),
     ], { label: b.name });
   }
 
