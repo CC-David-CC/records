@@ -14,6 +14,12 @@ CSV columns with explicit ISO timestamp offsets are recognized as Date with time
 
 In **My files**, select a saved `.records` project and choose **Rename** or **Move**. **Download** exports the editable project, including its attachments. To keep an independent copy, open a different folder in My files, select **Upload**, choose the downloaded file, and open it in Records. In the signed-in ksu.codes check, both files reopened with the same native project, seven view types and three attachments. Each copy had its own accepted Files revision. The upload rejected a project with the wrong format identifier and one with a missing attachment.
 
+## Local inspection forms
+
+A Records form adds rows to one table in the editable project. Select a table in a saved base and choose **Create view → Form**. Choose a title, field labels, help text and required fields. Select **Open form** to use it. A blank required field displays an error. A successful submission adds a row. Choose **Save** in the WebOS window to commit it to My files. If WebOS displays **Connection interrupted**, keep the tab open, reconnect and save the draft.
+
+In Grid view, expand the saved row to add a comment. **Record actions** includes Duplicate record and Delete record. The app’s **Undo** can recover a deleted record with its comment while that editor remains open. In the signed-in inspection replay, a fresh login after a gateway restart reopened the recovered record, its comment and the required form.
+
 ## Physical phone replay
 
 Use an enrolled account for the signed-in ksu.codes preview. The Anon step applies to the development desktop where the Records launcher is enabled for guests.
