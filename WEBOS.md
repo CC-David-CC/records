@@ -10,6 +10,10 @@ WebOS **Import** opens a CSV or TSV from My files. Choose an existing table as t
 
 CSV columns with explicit ISO timestamp offsets are recognized as Date with time. Records stores the instant in UTC, and CSV exports the UTC value. Put amounts for different currencies in separately named fields such as **USD** and **JPY**. Import keeps a column containing several currency symbols as text. In a saved view, filter by **Office** and use its **Download CSV** command to export the filtered rows and visible columns. The editable `.records` project contains the full base with links and attachments.
 
+## Moving a project between folders or devices
+
+In **My files**, select a saved `.records` project and choose **Rename** or **Move**. **Download** exports the editable project, including its attachments. To keep an independent copy, open a different folder in My files, select **Upload**, choose the downloaded file, and open it in Records. In the signed-in ksu.codes check, both files reopened with the same native project, seven view types and three attachments. Each copy had its own accepted Files revision. The upload rejected a project with the wrong format identifier and one with a missing attachment.
+
 ## Physical phone replay
 
 Use an enrolled account for the signed-in ksu.codes preview. The Anon step applies to the development desktop where the Records launcher is enabled for guests.
