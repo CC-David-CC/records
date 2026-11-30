@@ -92,7 +92,7 @@ export async function installExchange(studio, host, context, signal) {
     }
     async function add() {
       if (files.length===16) throw Error('A delivery can contain up to sixteen files.');
-      const picked=await pick({extensions:['.csv','.tsv','.pdf']});
+      const picked=await pick({extensions:['.csv','.tsv','.pdf','.png','.jpg','.jpeg','.webp']});
       if (!picked) return;
       const path=picked.replace(/^\//,'');
       if (files.some(f=>f.path===path)) return;
