@@ -1,0 +1,94 @@
+-- On a disposable database cloned from WebOS, as its migration owner. The
+-- harness supplies the browser-exported linked-workshop.records as source_hex.
+BEGIN;
+CREATE TEMP TABLE test_input AS SELECT decode(:'source_hex','hex') AS bytes;
+CREATE FUNCTION pg_temp.test_revision(who text, item_id uuid, edition bigint, payload bytea)
+RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+    INSERT INTO webos_files.item VALUES(who,item_id,false) ON CONFLICT DO NOTHING;
+    INSERT INTO webos_files.content(bytes) VALUES(payload) ON CONFLICT DO NOTHING;
+    INSERT INTO webos_files.revision(subject,id,ordinal,digest)
+    VALUES(who,item_id,edition,encode(sha256(payload),'hex'));
+END;
+$$;
+DO $$
+DECLARE
+    original bytea:=(SELECT bytes FROM test_input);
+    doc jsonb:=convert_from(original,'UTF8')::jsonb; bad jsonb; rewritten jsonb;
+    owners text[]:=(SELECT array_agg(subject ORDER BY subject) FROM (SELECT subject FROM webos_files.home ORDER BY subject LIMIT 2) h);
+    item_id uuid:=gen_random_uuid(); first_s bigint; second_s bigint; copy_s bigint;
+    original_path text; preview_path text; tab text; field_id text; name text;
+    array_path text[]; bad_path text; failure_count integer:=0; fixture_digest text;
+    old_count bigint; alternate_path text;
+BEGIN
+    IF cardinality(owners) IS DISTINCT FROM 2 THEN RAISE EXCEPTION 'Two existing test homes required'; END IF;
+    SELECT t->>'id',f->>'id' INTO STRICT tab,field_id FROM jsonb_array_elements(doc#>'{doc,tables}') t,
+        jsonb_array_elements(t->'fields') f WHERE f->>'type'='attachment';
+    array_path:=ARRAY['records',tab,'0','c',field_id];
+    original_path:=doc#>>(array_path||ARRAY['1','path']);
+    preview_path:=doc#>>(array_path||ARRAY['1','thumb']);
+    fixture_digest:=encode(sha256(decode(doc->'attachments'->original_path->>'base64','base64')),'hex');
+    IF fixture_digest IS DISTINCT FROM 'b662e3c74a383605c90f15cfc6ec9053452cb13ddf51032d878fdd18b2d4b587'
+       OR original_path IS NOT DISTINCT FROM preview_path THEN RAISE EXCEPTION 'Unexpected browser fixture'; END IF;
+    PERFORM pg_temp.test_revision(owners[1],item_id,1,original);
+    first_s:=webos_records.import_attachment_files(owners[1],item_id,1);
+    IF webos_records.import_attachment_files(owners[1],item_id,1)<>first_s OR
+        webos_records.export_attachment_files(first_s) IS DISTINCT FROM doc->'attachments' OR
+        (SELECT count(*) FROM webos_records.attachment_file WHERE snapshot=first_s)<>3 THEN
+        RAISE EXCEPTION 'First import, retry or complete export differs';
+    END IF;
+    -- The next row uses the same original and preview independently of the first.
+    rewritten:=jsonb_set(doc,ARRAY['records',tab,'1','c',field_id],doc#>array_path);
+    PERFORM pg_temp.test_revision(owners[1],item_id,2,convert_to(rewritten::text,'UTF8'));
+    second_s:=webos_records.import_attachment_files(owners[1],item_id,2);
+    PERFORM pg_temp.test_revision(owners[2],item_id,1,original);
+    copy_s:=webos_records.import_attachment_files(owners[2],item_id,1);
+    IF first_s=second_s OR first_s=copy_s OR second_s=copy_s OR
+        webos_records.export_attachment_files(second_s) IS DISTINCT FROM doc->'attachments' OR
+        webos_records.export_attachment_files(copy_s) IS DISTINCT FROM doc->'attachments' OR
+        (SELECT count(DISTINCT digest) FROM webos_records.attachment_file WHERE snapshot IN (first_s,second_s,copy_s))<>3
+    THEN RAISE EXCEPTION 'Independent homes, revision history or content reuse differs'; END IF;
+    FOREACH name IN ARRAY ARRAY['alias','bad size','wrong MIME','missing preview','orphan','invalid directory',
+        'noncanonical base64','cross-attachment preview','wrong format','directory escape'] LOOP
+        bad:=doc;
+        CASE name
+            WHEN 'alias' THEN bad:=jsonb_set(bad,array_path||ARRAY['1','thumb'],to_jsonb(original_path));
+            WHEN 'bad size' THEN bad:=jsonb_set(bad,array_path||ARRAY['1','size'],'1');
+            WHEN 'wrong MIME' THEN bad:=jsonb_set(bad,array_path||ARRAY['1','type'],'"text/plain"');
+            WHEN 'missing preview' THEN bad:=bad#-ARRAY['attachments',preview_path];
+            WHEN 'orphan' THEN
+                alternate_path:=regexp_replace(original_path,'[^/]+$','unused.bin');
+                bad:=jsonb_set(bad,ARRAY['attachments',alternate_path],'{"type":"application/octet-stream","base64":"3q2+7w=="}');
+            WHEN 'invalid directory' THEN
+                bad_path:=replace(original_path,'/files/','/other/');
+                bad:=jsonb_set(bad#-ARRAY['attachments',original_path],ARRAY['attachments',bad_path],bad->'attachments'->original_path);
+                bad:=jsonb_set(bad,array_path||ARRAY['1','path'],to_jsonb(bad_path));
+            WHEN 'noncanonical base64' THEN
+                bad:=jsonb_set(bad,ARRAY['attachments',original_path,'base64'],to_jsonb((bad#>>ARRAY['attachments',original_path,'base64'])||chr(10)));
+            WHEN 'cross-attachment preview' THEN
+                bad:=jsonb_set(bad,array_path||ARRAY['1','thumb'],bad#>(array_path||ARRAY['0','path']));
+            WHEN 'wrong format' THEN bad:=jsonb_set(bad,'{format}','"another-app"');
+            WHEN 'directory escape' THEN
+                bad_path:=regexp_replace(original_path,'[^/]+$','..');
+                bad:=jsonb_set(bad#-ARRAY['attachments',original_path],ARRAY['attachments',bad_path],bad->'attachments'->original_path);
+                bad:=jsonb_set(bad,array_path||ARRAY['1','path'],to_jsonb(bad_path));
+        END CASE;
+        SELECT count(*) INTO old_count FROM webos_files.content;
+        BEGIN
+            PERFORM pg_temp.test_revision(owners[1],item_id,3,convert_to(bad::text,'UTF8'));
+            PERFORM webos_records.import_attachment_files(owners[1],item_id,3);
+            RAISE EXCEPTION 'Accepted malformed case %',name;
+        EXCEPTION WHEN data_exception OR check_violation THEN
+            failure_count:=failure_count+1;
+        END;
+        IF EXISTS (SELECT FROM webos_files.revision WHERE (subject,id,ordinal)=(owners[1],item_id,3))
+            OR EXISTS (SELECT FROM webos_records.snapshot WHERE (owner_subject,item,ordinal)=(owners[1],item_id,3))
+            OR (SELECT count(*) FROM webos_files.content)<>old_count
+            OR webos_records.export_attachment_files(first_s) IS DISTINCT FROM doc->'attachments' THEN
+            RAISE EXCEPTION 'Malformed case % changed accepted state',name;
+        END IF;
+    END LOOP;
+    RAISE NOTICE 'Three isolated snapshots, three attachment payloads, exact native export, repeat import, ten invalid revisions rolled back (%).',failure_count;
+END;
+$$;
+ROLLBACK;

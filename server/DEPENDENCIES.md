@@ -1,0 +1,35 @@
+# PostgreSQL design for Records
+
+The editable contract is one `.records` file with `format=records-base`, `version=1` and `doc.v=1`. The current editor emits this format through `webos/project.js`. Twelve opening projects in the Vale Homes, Branch & Bough and Hedgerow Honey story ZIPs use it. Their tables have text fields and grid views. Tests also need linked tables, select options, filtered views, comments and binary attachments to exercise the full design.
+
+## Keys and independent facts
+
+| Relation | Determinant and facts |
+| --- | --- |
+| Accepted snapshot | (Files owner subject, immutable item ID, accepted ordinal) identifies one base. A portable base ID may recur under different owners and on Save as. The Files revision supplies the digest, bytes, submitting actor and acceptance time. |
+| Table | (snapshot, table ID) determines the name, primary field and next autonumber. (snapshot, position) determines the table ID for native array order. |
+| Field and view | Fields and views are independent children of a table. Each has an ID and a separate ordinal unique in its table. The primary field refers to the same table. A select choice belongs to its field, with its own ID, label, color and order. |
+| Row and cell | (table, row ID) determines the row’s manual sort value and metadata. The wire array position is separate from that value. (row, field) identifies a cell in that row’s table. Preserve missing, explicit null, and empty collections through reconstruction. |
+| Link | The link field identifies its target table, optional inverse field and single/multiple rule. A link associates one source row with one target row. Reciprocal views share a membership fact but the two displayed orders can differ. Verify both directions and store per-side positions. Two independent link fields connecting the same tables remain distinct. |
+| Selected choice and attachment | Each selected choice refers to an option of the same field. Ordered choices, linked rows, comments, edit history, and attached files are independent collections. A file can be referenced by several cells. Each attachment’s source and optional preview reference their own path. A path under the base resolves to a specific media type and exact bytes. Intern identical content in the existing Files content store. |
+| View configuration | A view has independent field order, hidden fields, widths, summaries, sorts, groupings and form fields. Sort/group order belongs to that view. Preserve nested filter conjunctions and condition order, choice IDs, and optional view-only settings. A historical change record can name a field since deleted. |
+| Addressed exchange | A sender signs a command for the immutable revision being offered and the intended recipient subject. The recipient explicitly accepts into its own Files under its own login. One receipt identifies which offered bytes and recipient revision were accepted. A reference such as WO-17 is business data and cannot confer access. A retry after acceptance returns the same receipt. |
+
+## Integration and evidence
+
+Use the existing Files admission, subject and current membership/grant checks. A recipient gets only the selected export or attachment. The sender's other rows and private notes stay in its own file. Documents that happen to have identical content still have independent ownership and project permissions. Diff the reconstructed native document against its submitted data, and verify each referenced blob by exact bytes.
+
+The first signed test needs two landlords and a contractor with separate WebOS accounts. The contractor issues a Vale-addressed bill for WO-17. Fern also has a WO-17 and must receive a denial if it presents the Vale identifiers. Vale accepts the original export once, closes the app and signs in again. Repeat delivery after interrupting acknowledgement, and show that the same exported revision, saved receipt and one imported row survive. In a second workflow update a two-key CSV, preserve a row’s link and source attachment, reject duplicate keys and recover a stale edit into a separate file. The English story ZIPs and the existing CSV import controls supply the data. Authentication, delivery and acknowledgement must use the product interfaces.
+
+## Attachment migration rehearsal
+
+Migration 001 indexes the attachment files of an accepted native revision. The revision identifies its project snapshot. Within that snapshot the attachment ID and filename identify one file, its media type and the digest of its bytes. Its bytes are interned in the existing Files content store. Multiple records can reference the same file. The importer checks source sizes, MIME types, complete path membership and canonical encoding, and rebuilds the full attachment manifest from these relations. Direct runtime access to these tables and functions is closed. The Files path and session authorization must be checked by the eventual full native importer and opener.
+
+The synthetic fixture in `tests/fixtures/linked-workshop.records` was exported by Chromium after two signed-in edits in the development desktop. It contains two linked tables, a text attachment and a 640 × 368 WebP image named `thumb.webp` with its separately generated preview. In an isolated restore with two disposable homes, install the migration as the schema owner. Run the test from the repository root with the same owner and the database connection selected through the environment.
+
+```sh
+psql -X -v ON_ERROR_STOP=1 -f server/migrations/001_attachment_files.sql
+psql -X -v ON_ERROR_STOP=1 -v source_hex="$(od -An -v -tx1 tests/fixtures/linked-workshop.records | tr -d ' \n')" -f server/tests/attachment_files.psql
+```
+
+The test rolls back its seeded revisions. It checks repeated import, two owners with the same portable file and item ID, a later edition with two rows referencing the same image, and ten invalid revisions. The first private restore had zero pre-existing Files items with a `.records` suffix. Migration 001 has only run in private rehearsal. The table, row, cell, link, view, comment and history conversions, verified grant-aware opener and writer, signed recipient handoff, live browser replay and physical device test remain open.
