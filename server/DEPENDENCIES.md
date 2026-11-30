@@ -49,3 +49,7 @@ python3 -B server/tests/native_cases.py | psql -X -v ON_ERROR_STOP=1
 ```
 
 The WebOS qualification runner adds the 12 opening projects directly from the three business-month ZIPs and reimports the edited browser export. The synthetic four-row project has four reciprocal memberships with different order at the two ends, a one-way self reference, a historical edit for a deleted field, repeated attachment uses and all seven view types. The separate private Files role test in `server/tests/personal_files.py` covers same-digest stale writes, independent homes, app enrollment removal, wrong paths, invalid renames and recovery into a separate file. The authenticated cross-company offer and acknowledgement and live canary remain later qualification steps.
+
+## Addressed documents
+
+Migrations 006 and 007 use Storage migration 022 for explicitly selected CSV, TSV and PDF revisions. The sender and the recipient each keep their own Records base. The receiving account accepts copies into My files and can import a CSV into a table using its normal keyed preview. The receiver explicitly acknowledges the reviewed edition of its saved project. The receipt identifies that edition and its SHA-256. The recipient’s other rows are never part of the receipt. Opening a file, performing a keyed import or saving a copy does not send an acknowledgement. The app checks its own immutable account ID from the current Files session and displays it so the other party can address the offer.

@@ -2,8 +2,22 @@ import {mountBinaryStudio} from './binary-studio.mjs';
 import manifest from './app.json' with {type:'json'};
 
 export function mount(host) {
-  return mountBinaryStudio(host, {
+  const studio = mountBinaryStudio(host, {
     name:manifest.name, extension:manifest.extension, openExtensions:[manifest.extension],
     imports:['.csv','.tsv'], browserSession:true,
   });
+  if (host.session().public.kind === 'registered') {
+    const controller = new AbortController();
+    const dispose = studio.dispose;
+    studio.dispose = () => {controller.abort();dispose();};
+    studio.ready.then(async () => {
+      const context = await host.storage.workspaceFileContext();
+      if (!context.valid() || controller.signal.aborted) return;
+      const {installExchange} = await import('./native/document-exchange.mjs');
+      await installExchange(studio,host,context,controller.signal);
+    }).catch(error => {
+      if (!controller.signal.aborted && ![403,404].includes(error.status)) console.warn('Records document exchange unavailable.',error.message);
+    });
+  }
+  return studio;
 }

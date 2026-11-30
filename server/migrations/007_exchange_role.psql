@@ -1,0 +1,5 @@
+BEGIN;
+GRANT EXECUTE ON FUNCTION webos_records.issue_documents(uuid,text,text,text[],text,jsonb),
+    webos_records.receive_documents(uuid,text,text[]),webos_records.acknowledge_documents(uuid,text,text[],text),
+    webos_records.document_deliveries(uuid) TO :"files_role";
+COMMIT;
