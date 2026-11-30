@@ -18,18 +18,24 @@ function ids(items, prefix) {
 }
 
 function attachmentPaths(doc, records) {
-  const paths = new Set();
+  const paths = new Map();
   for (const table of doc.tables) {
     for (const field of table.fields.filter(f => f.type === 'attachment')) {
       for (const record of records[table.id]) {
         const attachments = record.c[field.id] ?? [];
         requireValue(Array.isArray(attachments));
         for (const attachment of attachments) {
-          requireValue(object(attachment) && typeof attachment.name === 'string' && ID_RE.test(attachment.id));
+          requireValue(object(attachment) && typeof attachment.name === 'string' && typeof attachment.type === 'string' &&
+            Number.isSafeInteger(attachment.size) && attachment.size >= 0 && typeof attachment.id === 'string' &&
+            attachment.id.startsWith('att') && ID_RE.test(attachment.id) && attachment.path !== attachment.thumb);
           for (const path of [attachment.path, ...(attachment.thumb ? [attachment.thumb] : [])]) {
             const prefix = 'bases/' + doc.id + '/files/' + attachment.id + '/';
             requireValue(typeof path === 'string' && path.startsWith(prefix) && /^[^/\\\x00-\x1f]+$/.test(path.slice(prefix.length)) && !['.','..'].includes(path.slice(prefix.length)));
-            paths.add(path);
+            if (path === attachment.path) {
+              const prior = paths.get(path);
+              requireValue(!prior || (prior.size === attachment.size && prior.type === attachment.type));
+              paths.set(path, attachment);
+            } else if (!paths.has(path)) paths.set(path, null);
           }
         }
       }
@@ -97,17 +103,31 @@ export function decodeProject(bytes) {
       table.views.every(v => typeof v.name === 'string' && Object.hasOwn(VIEW_TYPES,v.type)));
     const rows = data.records[table.id];
     ids(rows,'rec');
-    requireValue(rows.every(r => object(r.c) && Number.isFinite(r.o)));
+    const choices = new Map();
+    for (const field of table.fields.filter(f => ['singleSelect','multipleSelect'].includes(f.type))) {
+      choices.set(field.id, ids(field.options?.choices ?? [], 'sel'));
+    }
+    for (const row of rows) {
+      requireValue(object(row.c) && Number.isFinite(row.o));
+      for (const [fid,value] of Object.entries(row.c)) {
+        requireValue(fields.has(fid));
+        if (value == null || !choices.has(fid)) continue;
+        const field = table.fields.find(f => f.id === fid);
+        const selected = field.type === 'singleSelect' ? [value] : value;
+        requireValue(Array.isArray(selected) && new Set(selected).size === selected.length &&
+          selected.every(id => choices.get(fid).has(id)));
+      }
+    }
   }
   validateLinks(data.doc, data.records);
   const paths = attachmentPaths(data.doc,data.records);
   requireValue(Object.keys(data.attachments).length === paths.size);
   const blobs = new Map();
-  for (const path of paths) {
+  for (const [path, original] of paths) {
     const entry = data.attachments[path];
     requireValue(object(entry) && typeof entry.type === 'string' && typeof entry.base64 === 'string');
     const binary = atob(entry.base64);
-    requireValue(btoa(binary) === entry.base64);
+    requireValue(btoa(binary) === entry.base64 && (!original || (original.size === binary.length && original.type === entry.type)));
     blobs.set(path,new Blob([Uint8Array.from(binary,c => c.charCodeAt(0))],{type:entry.type}));
   }
   return {...data,blobs};
@@ -117,9 +137,9 @@ export async function encodeProject(base, store) {
   const doc = structuredClone(base.doc);
   const records = Object.fromEntries(base.tableList().map(t => [t.id,structuredClone([...t.records.values()])]));
   const attachments = {};
-  for (const path of attachmentPaths(doc,records)) {
+  for (const [path, original] of attachmentPaths(doc,records)) {
     const blob = await store.readFile(path);
-    if (!blob) throw Error('An attachment is missing. Save stopped.');
+    if (!blob || (original && (original.size !== blob.size || original.type !== blob.type))) throw Error('An attachment is missing or differs from its record. Save stopped.');
     const bytes = new Uint8Array(await blob.arrayBuffer());
     let binary = '';
     for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.subarray(i,i+8192));

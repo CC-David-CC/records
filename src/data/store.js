@@ -571,7 +571,8 @@ export class Store extends Emitter {
     await this.write(path, file);
     const att = { id, name: file.name || name, size: file.size, type: file.type || '', path };
     if (thumb?.blob) {
-      const tp = `${basePath(baseId)}/files/${id}/thumb.webp`;
+      const thumbnailName = name.toLowerCase() === 'thumb.webp' ? 'preview.webp' : 'thumb.webp';
+      const tp = `${basePath(baseId)}/files/${id}/${thumbnailName}`;
       await this.write(tp, thumb.blob);
       att.thumb = tp;
       att.width = thumb.width;

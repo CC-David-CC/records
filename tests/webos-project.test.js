@@ -38,3 +38,35 @@ test('round trips reciprocal links and rejects missing targets or missing revers
     expect(() => decodeProject(new TextEncoder().encode(JSON.stringify(invalid)))).toThrow(/Invalid Records project/);
   }
 });
+
+test('a source named thumb.webp and its preview retain their own bytes through Save and Open', async () => {
+  const {Store} = await import('../src/data/store.js');
+  const {memoryBackend} = await import('../src/data/backend.js');
+  const base = new Base(makeBaseDoc());
+  const table = base.tableList()[0];
+  const store = new Store({backend:memoryBackend()});
+  const original = new File(['fictional source image'], 'thumb.webp', {type:'image/webp'});
+  const preview = new Blob(['preview'], {type:'image/webp'});
+  const a = await store.putFile(base.id, original, {thumb:{blob:preview,width:40,height:30}});
+  expect(a.path).not.toBe(a.thumb);
+  const field = base.addField(table.id,{name:'Job evidence',type:'attachment'});
+  base.createRecords(table.id,[{[field]:[a]}]);
+  const bytes = await encodeProject(base,store), project = decodeProject(bytes);
+  expect(await project.blobs.get(a.path).text()).toBe('fictional source image');
+  expect(await project.blobs.get(a.thumb).text()).toBe('preview');
+  const wrong = JSON.parse(new TextDecoder().decode(bytes));
+  wrong.attachments[a.path] = wrong.attachments[a.thumb];
+  expect(() => decodeProject(new TextEncoder().encode(JSON.stringify(wrong)))).toThrow();
+});
+
+test('a cell belongs to a declared field and selected options belong to that field', async () => {
+  const base = new Base(makeBaseDoc()), table = base.tableList()[0];
+  const status = table.fields.find(f => f.type === 'singleSelect');
+  const [row] = base.createRecords(table.id,[{[status.id]:status.options.choices[0].id}]);
+  const bytes = await encodeProject(base,{});
+  for (const [field,value] of [['fld00000000000000','orphan'],[status.id,'sel00000000000000']]) {
+    const doc = JSON.parse(new TextDecoder().decode(bytes));
+    doc.records[table.id].find(r=>r.id===row).c[field] = value;
+    expect(() => decodeProject(new TextEncoder().encode(JSON.stringify(doc)))).toThrow();
+  }
+});
