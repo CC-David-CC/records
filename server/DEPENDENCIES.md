@@ -48,7 +48,7 @@ With migrations installed in a disposable restored database, a schema owner can 
 python3 -B server/tests/native_cases.py | psql -X -v ON_ERROR_STOP=1
 ```
 
-The WebOS qualification runner adds the 12 opening projects directly from the three business-month ZIPs and reimports the edited browser export. The synthetic four-row project has four reciprocal memberships with different order at the two ends, a one-way self reference, a historical edit for a deleted field, repeated attachment uses and all seven view types. The separate private Files role test in `server/tests/personal_files.py` covers same-digest stale writes, independent homes, app enrollment removal, wrong paths, invalid renames and recovery into a separate file. The authenticated cross-company offer and acknowledgement and live canary remain later qualification steps.
+The WebOS qualification runner adds the 12 opening projects directly from the three business-month ZIPs and reimports the edited browser export. The synthetic four-row project has four reciprocal memberships with different order at the two ends, a one-way self reference, a historical edit for a deleted field, repeated attachment uses and all seven view types. The separate private Files role test in `server/tests/personal_files.py` covers same-digest stale writes, independent homes, app enrollment removal, wrong paths, invalid renames and recovery into a separate file. The addressed-document and live signed-in checks are described in the [WebOS integration notes](../WEBOS.md#document-exchange-preview).
 
 ## Addressed documents
 
