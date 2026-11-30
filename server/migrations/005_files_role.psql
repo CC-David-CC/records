@@ -1,0 +1,4 @@
+BEGIN;
+GRANT USAGE ON SCHEMA webos_records TO :"files_role";
+GRANT EXECUTE ON FUNCTION webos_records.open_native(text[],uuid,bigint) TO :"files_role";
+COMMIT;

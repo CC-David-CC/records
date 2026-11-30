@@ -1,0 +1,67 @@
+-- Expects transaction-local native_cases(name,valid,payload) in a disposable restored database.
+INSERT INTO native_cases SELECT 'duplicate wire key',false,
+    convert_to(replace(convert_from(payload,'UTF8'),'"format":','"format":"unknown","format":'),'UTF8')
+    FROM native_cases WHERE name='browser export';
+CREATE TEMP TABLE native_results(name text PRIMARY KEY, snapshot bigint, failures integer DEFAULT 0);
+DO $$
+DECLARE input record; owners text[]; item_id uuid; who text; s bigint; doc jsonb; before_content bigint;
+BEGIN
+    SELECT array_agg(subject) INTO owners FROM (SELECT subject FROM webos_files.home ORDER BY subject LIMIT 2) h;
+    IF cardinality(owners) IS DISTINCT FROM 2 THEN RAISE EXCEPTION 'Two test homes required'; END IF;
+    FOR input IN SELECT * FROM native_cases ORDER BY NOT valid,name LOOP
+        item_id:=gen_random_uuid();
+        doc:=convert_from(input.payload,'UTF8')::jsonb;
+        FOREACH who IN ARRAY owners LOOP
+            SELECT count(*) INTO before_content FROM webos_files.content;
+            BEGIN
+                INSERT INTO webos_files.item(subject,id,directory) VALUES(who,item_id,false);
+                INSERT INTO webos_files.content(bytes) VALUES(input.payload) ON CONFLICT DO NOTHING;
+                INSERT INTO webos_files.revision(subject,id,ordinal,digest) VALUES(who,item_id,1,encode(sha256(input.payload),'hex'));
+                s:=webos_records.import_native(who,item_id,1);
+                IF NOT input.valid THEN RAISE EXCEPTION 'Accepted invalid project %',input.name; END IF;
+                IF webos_records.export_native(s) IS DISTINCT FROM doc OR webos_records.import_native(who,item_id,1)<>s THEN
+                    RAISE EXCEPTION 'Wrong export or duplicate import for %',input.name;
+                END IF;
+                IF who=owners[1] THEN INSERT INTO native_results(name,snapshot) VALUES(input.name,s);
+                ELSIF s=(SELECT snapshot FROM native_results WHERE name=input.name) THEN RAISE EXCEPTION 'Two owners share a snapshot'; END IF;
+            EXCEPTION WHEN data_exception OR integrity_constraint_violation THEN
+                IF input.valid THEN RAISE; END IF;
+                INSERT INTO native_results(name,failures) VALUES(input.name,1)
+                    ON CONFLICT(name) DO UPDATE SET failures=native_results.failures+1;
+                IF EXISTS(SELECT FROM webos_files.item WHERE (subject,id)=(who,item_id))
+                    OR (SELECT count(*) FROM webos_files.content)<>before_content THEN RAISE EXCEPTION 'Partial invalid project %',input.name; END IF;
+            END;
+        END LOOP;
+    END LOOP;
+    -- Inspect normalized facts independently of the export JSON, including unequal ordering at both ends.
+    s:=(SELECT snapshot FROM native_results WHERE name='two-sided order');
+    IF (SELECT count(*) FROM webos_records.reciprocal_link l JOIN webos_records.cell c ON c.cell=l.first_cell
+        JOIN webos_records.data_table t USING(tab) WHERE t.snapshot=s)<>4 OR
+       (SELECT count(*) FROM webos_records.one_way_link l JOIN webos_records.cell c USING(cell)
+        JOIN webos_records.data_table t USING(tab) WHERE t.snapshot=s)<>1 OR
+       (SELECT count(*) FROM webos_records.selected_choice x JOIN webos_records.data_table t USING(tab) WHERE t.snapshot=s)<>4 OR
+       (SELECT count(*) FROM webos_records.attachment WHERE snapshot=s)<>2 OR
+       (SELECT count(*) FROM webos_records.attached a JOIN webos_records.cell c USING(cell) JOIN webos_records.data_table t USING(tab)
+        WHERE t.snapshot=s)<>4 OR
+       (SELECT count(*) FROM webos_records.comment c JOIN webos_records.data_table t USING(tab) WHERE t.snapshot=s)<>1 OR
+       (SELECT count(*) FROM webos_records.edit_history h JOIN webos_records.data_table t USING(tab) WHERE t.snapshot=s)<>4 THEN
+        RAISE EXCEPTION 'Independent normalized row counts differ';
+    END IF;
+    s:=(SELECT snapshot FROM native_results WHERE name='all seven views');
+    IF (SELECT count(DISTINCT v.kind) FROM webos_records.saved_view v JOIN webos_records.data_table t USING(tab) WHERE t.snapshot=s)<>7
+        OR (SELECT count(*) FROM webos_records.view_field_list v JOIN webos_records.data_table t USING(tab) WHERE t.snapshot=s AND slot='form.fields')<>2
+        OR (SELECT count(*) FROM webos_records.filter_node n JOIN webos_records.filter_tree f USING(tree)
+            JOIN webos_records.data_table t USING(tab) WHERE t.snapshot=s AND cardinality(n.path)=2)<>2
+        OR (SELECT count(*) FROM webos_records.filter_operand o JOIN webos_records.filter_tree f USING(tree)
+            JOIN webos_records.data_table t USING(tab) WHERE t.snapshot=s)<>2
+        OR (SELECT count(*) FROM webos_records.view_field_setting v JOIN webos_records.data_table t USING(tab) WHERE t.snapshot=s)<>2 THEN
+        RAISE EXCEPTION 'Independent view facts differ';
+    END IF;
+    SET CONSTRAINTS ALL IMMEDIATE;
+    IF (SELECT count(*) FROM native_cases)<>(SELECT count(*) FROM native_results) OR
+        EXISTS(SELECT FROM native_results WHERE failures NOT IN (0,2)) THEN RAISE EXCEPTION 'Missing test result'; END IF;
+END;
+$$;
+SELECT jsonb_build_object('valid_projects',count(*) FILTER(WHERE failures=0),'invalid_projects',count(*) FILTER(WHERE failures=2),
+    'homes_per_case',2,'paired_edges',4,'one_way_edges',1,'selected_choices',4,'attachment_descriptors',2,'attachment_uses',4,
+    'comments',1,'historical_edits',4) FROM native_results;

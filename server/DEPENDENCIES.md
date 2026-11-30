@@ -32,4 +32,20 @@ psql -X -v ON_ERROR_STOP=1 -f server/migrations/001_attachment_files.sql
 psql -X -v ON_ERROR_STOP=1 -v source_hex="$(od -An -v -tx1 tests/fixtures/linked-workshop.records | tr -d ' \n')" -f server/tests/attachment_files.psql
 ```
 
-The test rolls back its seeded revisions. It checks repeated import, two owners with the same portable file and item ID, a later edition with two rows referencing the same image, and ten invalid revisions. The first private restore had zero pre-existing Files items with a `.records` suffix. Migration 001 has only run in private rehearsal. The table, row, cell, link, view, comment and history conversions, verified grant-aware opener and writer, signed recipient handoff, live browser replay and physical device test remain open.
+The test rolls back its seeded revisions. It checks repeated import, two owners with the same portable file and item ID, a later edition with two rows referencing the same image, and ten invalid revisions. The first private restore had zero pre-existing Files items with a `.records` suffix. Migration 001 has only run in private rehearsal. Subsequent migrations build the rest of the native project and connect personal Files.
+
+## Native project, views and personal Files
+
+Migration 002 stores table and row wire order independently from manual row order. Scalar cells have scoped row and field keys. A present JSON null has a cell row, an omitted field has none, and an empty link or multi-select has a cell and zero memberships. Choice selections reference options of that field. The two ends of a reciprocal relationship identify one membership and independently determine each end’s order. A one-way link references one row of its configured target table. Original files and generated previews remain distinct. A reusable attachment descriptor can appear in several cells. Comments and edit history are independent ordered lists. A historical field name may outlive its field. Scalar metadata remains on its owning entity. The importer validates the accepted UTF-8 JSON, rejects duplicate object keys and compares its entire relational reconstruction with the submitted project before commit.
+
+Migration 003 stores widths and summaries by field, and each view’s ranked sorts, groups, hidden fields, form fields and collapsed paths separately. Each color rule owns its filter. A predicate node belongs to one filter tree and one ordered path. A leaf can have a scalar operand, an ordered list such as selected options, or a date specification. A rule for one view never adds a condition to another view. Missing, empty and null view settings reconstruct separately. The migration also converts any previously captured view and checks it against its earlier representation before removing the nested settings.
+
+Migrations 004 and 005 connect the personal project to the existing Files writer and reader. The writer checks the verified subject and Records preview enrollment, captures facts in the transaction that accepts the revision, and requires the accepted edition for later writes. Renaming an existing file into the app format validates its current edition. Open checks the caller’s private path and current edition. The Files service role can call the scoped opener. The gateway uses the shared Files serializer to apply the original wire formatting and verifies the original SHA-256 before returning bytes.
+
+With migrations installed in a disposable restored database, a schema owner can run the portable normalized project tests from the repository root.
+
+```sh
+python3 -B server/tests/native_cases.py | psql -X -v ON_ERROR_STOP=1
+```
+
+The WebOS qualification runner adds the 12 opening projects directly from the three business-month ZIPs and reimports the edited browser export. The synthetic four-row project has four reciprocal memberships with different order at the two ends, a one-way self reference, a historical edit for a deleted field, repeated attachment uses and all seven view types. The separate private Files role test in `server/tests/personal_files.py` covers same-digest stale writes, independent homes, app enrollment removal, wrong paths, invalid renames and recovery into a separate file. The authenticated cross-company offer and acknowledgement and live canary remain later qualification steps.
