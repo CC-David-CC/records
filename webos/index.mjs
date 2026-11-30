@@ -14,9 +14,11 @@ export function mount(host) {
       const context = await host.storage.workspaceFileContext();
       if (!context.valid() || controller.signal.aborted) return;
       const {installExchange} = await import('./native/document-exchange.mjs');
-      await installExchange(studio,host,context,controller.signal);
+      const {installTeamProjects} = await import('./team-projects.mjs');
+      await Promise.all([installExchange(studio,host,context,controller.signal),
+        installTeamProjects(studio,context,controller.signal,manifest)]);
     }).catch(error => {
-      if (!controller.signal.aborted && ![403,404].includes(error.status)) console.warn('Records document exchange unavailable.',error.message);
+      if (!controller.signal.aborted && ![403,404].includes(error.status)) console.warn('Records account controls unavailable.',error.message);
     });
   }
   return studio;

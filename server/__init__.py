@@ -3,6 +3,7 @@ import json
 import re
 from uuid import UUID
 
+from webos_storage.team_projects import TEAM_FIELDS, dispatch_project
 from webos_storage.policy import Denied, exact, parts
 
 
@@ -26,6 +27,8 @@ def revision(value):
 
 def dispatch(store, principal, request):
     operation = request.get('operation')
+    if isinstance(operation,str) and operation in TEAM_FIELDS:
+        return dispatch_project(store,principal,request,app='records')
     fields = {'deliveries': ('after',), 'offer-documents': ('requestId','recipient','label','path','revision','files'),
               'receive-documents': ('offer','manifestSHA256','folder'),
               'acknowledge-documents': ('offer','manifestSHA256','path','revision')}
