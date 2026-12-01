@@ -14,6 +14,12 @@ CSV columns with explicit ISO timestamp offsets are recognized as Date with time
 
 In **My files**, select a saved `.records` project and choose **Rename** or **Move**. **Download** exports the editable project, including its attachments. To keep an independent copy, open a different folder in My files, select **Upload**, choose the downloaded file, and open it in Records. In the signed-in ksu.codes check, both files reopened with the same native project, seven view types and three attachments. Each copy had its own accepted Files revision. The upload rejected a project with the wrong format identifier and one with a missing attachment.
 
+## Signed-in storage and recovery
+
+WebOS keeps the name, permissions and accepted revision in My files. PostgreSQL holds the records, table schema, saved views, comments, links and attachment references for that revision. Opening or downloading generates the same editable `.records` document from those facts. Earlier archived revisions and uploaded attachments retain their original bytes and checksums. [Database schema and source dependencies](server/DEPENDENCIES.md#generated-editions)
+
+When another window or team member advances the revision, keep your draft open or use **Save as** to give it a different file name. Reopen the accepted revision through My files before applying your changes. Team projects lets an entitled worker save a fresh working copy under a new name. An addressed receipt still points to the exact delivered or reviewed revision.
+
 ## Local inspection forms
 
 A Records form adds rows to one table in the editable project. Select a table in a saved base and choose **Create view → Form**. Choose a title, field labels, help text and required fields. Select **Open form** to use it. A blank required field displays an error. A successful submission adds a row. Choose **Save** in the WebOS window to commit it to My files. If WebOS displays **Connection interrupted**, keep the tab open, reconnect and save the draft.
