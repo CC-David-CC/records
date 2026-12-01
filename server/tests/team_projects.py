@@ -12,8 +12,9 @@ import uuid
 import psycopg
 
 
-def verify(database, opening):
-    assert re.fullmatch(r'webos_qa_records_team_\d{2}', database)
+def verify(database, opening, *, generated=False):
+    fixture = 'generated' if generated else 'team_'
+    assert re.fullmatch(r'webos_qa_records_'+fixture+r'\d{2}', database)
     db=psycopg.connect(dbname=database)
     sql=db.execute
     checks=[]
@@ -131,7 +132,18 @@ def verify(database, opening):
         reject('revocation stops updates and retries','42501',lambda:submit(target,personal,rev(draft),accepted))
         assert json.loads(one('SELECT webos_records.open_native(%s,%s,%s)',[personal],item,draft[1]))==pending
         signin(manager);share('edit')
-        fresh=copy.deepcopy(newer);fresh['doc']['id']='app123456789ABCDE'
+        fresh=copy.deepcopy(newer)
+        old_prefix=f"bases/{fresh['doc']['id']}/files/"
+        fresh['doc']['id']='app123456789ABCDE'
+        new_prefix=f"bases/{fresh['doc']['id']}/files/"
+        fresh['attachments']={new_prefix+path.removeprefix(old_prefix):data for path,data in fresh['attachments'].items()}
+        for table in fresh['doc']['tables']:
+            for field in (f for f in table['fields'] if f['type']=='attachment'):
+                for row in fresh['records'][table['id']]:
+                    for attachment in row['c'].get(field['id']) or []:
+                        for attr in ('path','thumb'):
+                            if attachment.get(attr):
+                                attachment[attr]=new_prefix+attachment[attr].removeprefix(old_prefix)
         replaced=save(name,fresh,now)
         signin(worker)
         assert not sql("SELECT * FROM webos_teams.documents('records')").fetchall()
@@ -150,6 +162,58 @@ def verify(database, opening):
             WHERE base.owner_subject=%s AND submitted.owner_subject=%s ORDER BY base.ordinal""",(manager[0],worker[0])).fetchall()
         assert receipts==[(1,2,worker[0],2,change[2]),(2,2,worker[0],2,change[2])]
         checks.append('one changed revision, one no-change decision and the actual worker as revision actor')
+        if generated:
+            missing=copy.deepcopy(opening)
+            missing['attachments'].pop(next(iter(missing['attachments'])))
+            malformed=copy.deepcopy(opening)
+            malformed['doc']['unclassifiedList']=[]
+            signin(manager)
+            reject('Missing attachment rolls back the generated edition','22023',lambda:save('Invalid attachment.records',missing))
+            reject('Nested metadata requires its own relation','22023',lambda:save('Invalid metadata.records',malformed))
+            sql('RESET ROLE')
+            assert one('''SELECT count(*) FROM webos_files.revision r WHERE (r.subject,r.id,r.ordinal)=(%s,%s,2)
+                AND r.codec='records/1-json-1' AND r.opaque_digest IS NULL AND NOT EXISTS
+                (SELECT FROM webos_files.content b WHERE b.digest=r.digest)''',manager[0],home[0])==1
+            checks.append('Generated manager revision has no serialized project blob')
+
+            # Seed two accepted opaque Files editions through the old API path.
+            # Closing the transaction restores the codec and removes test data.
+            sql("DELETE FROM webos_files.project_extension WHERE extension='.records'")
+            legacy_name='Predating owner.records'
+            legacy_draft='Predating worker.records'
+            signin(manager)
+            old=save(legacy_name,opening)
+            legacy_target=one("SELECT webos_teams.share_document('records',%s,%s,%s,%s,'edit')",
+                              team,[legacy_name],rev(old),worker[0])
+            signin(worker)
+            draft_item=take(legacy_target,legacy_draft,uuid.uuid4())
+            local=file_state(legacy_draft)
+            assert local[0]==draft_item and local[2]==old[2]
+            proposal=copy.deepcopy(opening)
+            proposal['doc']['name']='Earlier inspection draft'
+            draft=save(legacy_draft,proposal,local)
+            sql('RESET ROLE')
+            sql("INSERT INTO webos_files.project_extension VALUES('.records','records/1-json-1')")
+            signin(worker)
+            converted=submit(legacy_target,legacy_draft,rev(draft),rev(old))
+            assert converted==f'{old[0]}.2'
+            assert submit(legacy_target,legacy_draft,rev(draft),rev(old))==converted
+            assert submit(legacy_target,legacy_draft,rev(draft),converted)==converted
+            assert file_state(legacy_draft)==draft
+            checks.append('An earlier working copy publishes once and stays byte-identical in the worker’s Files')
+            signin(manager)
+            accepted=file_state(legacy_name)
+            body=one('SELECT webos_files.open_generated(%s,%s,%s)',[legacy_name],*accepted[:2])
+            assert rev(accepted)==converted and accepted[2]==hashlib.sha256(body).hexdigest()!=draft[2]
+            assert json.loads(body)==proposal
+            sql('RESET ROLE')
+            assert one('''SELECT count(*) FROM webos_files.revision r WHERE (r.subject,r.id,r.ordinal,r.actor)=(%s,%s,2,%s)
+                AND r.codec='records/1-json-1' AND r.opaque_digest IS NULL AND NOT EXISTS
+                (SELECT FROM webos_files.content b WHERE b.digest=r.digest)''',manager[0],old[0],worker[0])==1
+            assert one('SELECT webos_files.revision_bytes(%s,%s,1)',manager[0],old[0])==json.dumps(opening,indent=2).encode()
+            assert one('SELECT webos_files.revision_bytes(%s,%s,2)',worker[0],draft[0])==json.dumps(proposal,indent=2).encode()
+            checks.append('Earlier owner bytes still match and accepted semantic conversion keeps the worker actor')
+            sql('SET CONSTRAINTS ALL IMMEDIATE')
         return checks
     finally:
         db.rollback();db.close()

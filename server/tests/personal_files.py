@@ -28,6 +28,7 @@ def run(database, raw):
             sessions[subject] = (sid, x, y)
         epochs = sql('SELECT t.epoch::text,a.epoch::text FROM webos_files.tree_authority t CROSS JOIN webos_files.admission_authority a').fetchone()
         sql("INSERT INTO webos_files.app_preview VALUES('records',%s) ON CONFLICT DO NOTHING",(owner,))
+        sql("DELETE FROM webos_files.app_preview WHERE (app,subject)=('records',%s)",(stranger,))
 
         @contextmanager
         def session(subject):
