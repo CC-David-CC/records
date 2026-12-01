@@ -20,7 +20,9 @@ function labeled(label, input) {
 // The same signed-in sender can repeat an interrupted offer after reopening
 // the app. The selected file revisions and recipient define that action.
 export async function offerRequestId(owner, recipient, label, revision, files) {
-  const key = JSON.stringify(['records.offer/1',owner,recipient,label,revision,files.map(f=>[f.path,f.revision])]);
+  const originals=files[0]?.key !== undefined;
+  const key = JSON.stringify([originals ? 'records.offer-originals/1' : 'records.offer/1',owner,recipient,label,revision,
+    originals ? files.map(f=>f.key) : files.map(f=>[f.path,f.revision])]);
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(key)));
   digest[6] = (digest[6]&15)|128;
   digest[8] = (digest[8]&63)|128;
@@ -43,8 +45,19 @@ export async function installExchange(studio, host, context, signal) {
   studio.element.querySelector('.binary-studio-tools').append(launch);
   function saved() {
     const state=studio.inspect();
-    if (!state.path || !state.acceptedRevision || state.dirty) throw Error('Save your current Records project first.');
-    return {path:state.path,revision:state.acceptedRevision};
+    if ((!state.path && !state.project) || !state.acceptedRevision || state.dirty) throw Error('Save your current Records project first.');
+    return {...(state.project ? {project:state.project} : {path:state.path}),revision:state.acceptedRevision};
+  }
+  async function readOriginal(delivery,file,position) {
+    const received=await request('read-project-original',{offer:delivery.id,manifestSHA256:delivery.manifestSHA256,position});
+    if (received.name!==file.name || received.sha256!==file.sha256 || typeof received.data!=='string' ||
+        received.data.length!==4*Math.ceil(file.size/3)) throw Error('The original differs from the accepted delivery.');
+    const bytes=Uint8Array.from(atob(received.data),char=>char.charCodeAt(0));
+    const hash=new Uint8Array(await crypto.subtle.digest('SHA-256',bytes));
+    const checksum=Array.from(hash,b=>b.toString(16).padStart(2,'0')).join('');
+    current();
+    if (bytes.byteLength!==file.size || checksum!==file.sha256) throw Error('The original differs from the accepted delivery.');
+    return bytes;
   }
   function open() {
     if (studio.element.querySelector('.records-exchange')) return;
@@ -52,12 +65,13 @@ export async function installExchange(studio, host, context, signal) {
     panel.className='records-exchange';
     panel.setAttribute('aria-label','Document exchange');
     panel.style.cssText='width:min(40rem,90vw);max-height:85dvh;overflow:auto;overflow-wrap:anywhere';
-    const status=node('p'), body=node('section'), list=node('section'), selected=node('ul');
+    const status=node('p'), body=node('section'), list=node('section'), selected=node('ul'), options=node('section');
     status.setAttribute('role','status');
     const recipient=node('input'), title=node('input');
     recipient.placeholder='user:…'; title.maxLength=160;
     const files=[];
-    let busy=false, closed=false, after=null;
+    const catalog=!studio.inspect().path;
+    let busy=false, closed=false, after=null, selectedRevision;
     async function run(action) {
       if (busy || closed) return;
       busy=true; body.inert=true;
@@ -70,8 +84,9 @@ export async function installExchange(studio, host, context, signal) {
         }
       } finally {busy=false;body.inert=false;}
     }
-    function end() {
-      closed=true;panel.remove();launch.focus();
+    function end(restoreFocus=true) {
+      closed=true;panel.remove();
+      if (restoreFocus!==false) launch.focus();
       signal.removeEventListener('abort',end);
     }
     panel.addEventListener('cancel',event=>{event.preventDefault();end();});
@@ -85,9 +100,34 @@ export async function installExchange(studio, host, context, signal) {
     function renderSelection() {
       selected.replaceChildren();
       for (const f of files) {
-        const line=node('li',f.path+' ');
+        const line=node('li',(f.name ?? f.path)+' ');
         line.append(button('Remove',()=>{files.splice(files.indexOf(f),1);renderSelection();}));
         selected.append(line);
+      }
+    }
+    async function chooseOriginals(afterKey=null) {
+      const project=saved();
+      if (!project.project) throw Error('Open a saved Records project.');
+      const result=await request('project-originals',{...project,after:afterKey});
+      if (!afterKey) options.replaceChildren();
+      else options.querySelector('[data-original-more]')?.remove();
+      if (selectedRevision && selectedRevision!==project.revision) {
+        files.length=0;
+        renderSelection();
+      }
+      selectedRevision=project.revision;
+      if (!result.originals.length && !afterKey) options.append(node('p','Add CSV, TSV, PDF or image attachments to the project and save it first.'));
+      for (const original of result.originals) options.append(button('Select '+original.name,()=>run(async()=>{
+        if (files.length===16) throw Error('A delivery can contain up to sixteen originals.');
+        if (files.some(f=>f.key===original.key)) return;
+        if (files.some(f=>f.name===original.name)) throw Error('Choose originals with distinct names.');
+        files.push(original);
+        renderSelection();
+      })));
+      if (result.after) {
+        const more=button('More originals',()=>run(()=>chooseOriginals(result.after)));
+        more.dataset.originalMore='';
+        options.append(more);
       }
     }
     async function add() {
@@ -107,8 +147,10 @@ export async function installExchange(studio, host, context, signal) {
       const project=saved(), address=recipient.value.trim(), label=title.value.trim();
       if (!files.length || !label || !/^user:[a-f0-9-]{36}$/.test(address)) throw Error('Enter the recipient account ID and title, then choose documents.');
       const requestId=await offerRequestId(context.owner,address,label,project.revision,files);
-      await request('offer-documents',{requestId,recipient:address,label,...project,files});
-      files.length=0;renderSelection();title.value='';await refresh();
+      if (catalog && selectedRevision!==project.revision) throw Error('Choose originals from the current saved revision.');
+      await request(catalog ? 'offer-project-originals' : 'offer-documents',
+        {requestId,recipient:address,label,...project,...(catalog ? {originals:files.map(f=>f.key)} : {files})});
+      files.length=0;renderSelection();options.replaceChildren();title.value='';await refresh();
       status.textContent='Documents offered. The recipient can now accept a copy.';
     }
     function show(d) {
@@ -118,16 +160,50 @@ export async function installExchange(studio, host, context, signal) {
       const state=d.confirmedAt ? 'Acknowledged' : d.acceptedAt ? 'Accepted' : 'Offered';
       card.append(node('h3',d.label),node('p',state+' · '+(incoming?'From '+d.sender:'To '+d.recipient)));
       const offered=node('ul');
-      for (const f of d.files) offered.append(node('li',f.name+' ('+f.size+' bytes)'));
+      for (const [index,f] of d.files.entries()) {
+        const row=node('li',f.name+' ('+f.size+' bytes) ');
+        if (incoming && d.acceptedAt && f.attachmentKey) {
+          row.append(button('Download '+f.name,()=>run(async()=>{
+            const data=await readOriginal(d,f,index+1);
+            const url=URL.createObjectURL(new Blob([data],{type:'application/octet-stream'}));
+            const link=node('a');
+            link.href=url;link.download=f.name;link.hidden=true;
+            panel.append(link);link.click();link.remove();
+            setTimeout(()=>URL.revokeObjectURL(url),60000);
+            status.textContent='Downloaded '+f.name+'.';
+          })));
+          if (/\.(csv|tsv)$/i.test(f.name)) row.append(button('Import '+f.name,()=>run(async()=>{
+            const data=await readOriginal(d,f,index+1);
+            panel.close();
+            try {
+              await studio.importData(f.name,data);
+              end(false);
+            } catch (error) {
+              if (!closed) panel.showModal();
+              throw error;
+            }
+          })));
+        }
+        offered.append(row);
+      }
       card.append(offered);
-      if (incoming && !d.acceptedAt) card.append(button('Accept into My files',()=>run(async()=>{
-        const picked=await pick({foldersOnly:true});
-        if (!picked) return;
-        await request('receive-documents',{offer:d.id,manifestSHA256:d.manifestSHA256,folder:picked.replace(/^\//,'')});
-        await refresh();status.textContent='Files accepted. Import the CSV or TSV in Records, save your project, then acknowledge it here.';
-      })));
+      if (incoming && !d.acceptedAt) {
+        const selection={offer:d.id,manifestSHA256:d.manifestSHA256};
+        if (d.files[0]?.attachmentKey) card.append(button('Accept documents',()=>run(async()=>{
+          await request('accept-project-originals',selection);
+          await refresh();status.textContent='Documents accepted. Import or download the originals to review them.';
+        })));
+        else card.append(button('Accept into My files',()=>run(async()=>{
+          const picked=await pick({foldersOnly:true});
+          if (!picked) return;
+          await request('receive-documents',{...selection,folder:picked.replace(/^\//,'')});
+          await refresh();status.textContent='Files accepted. Import the CSV or TSV in Records, save your project, then acknowledge it here.';
+        })));
+      }
       if (incoming && d.acceptedAt && !d.confirmedAt) card.append(button('Acknowledge with saved project',()=>run(async()=>{
-        await request('acknowledge-documents',{offer:d.id,manifestSHA256:d.manifestSHA256,...saved()});
+        const project=saved();
+        await request(project.project ? 'acknowledge-project-documents' : 'acknowledge-documents',
+          {offer:d.id,manifestSHA256:d.manifestSHA256,...project});
         await refresh();status.textContent='Your acknowledgement identifies the saved project revision.';
       })));
       const details=node('details');
@@ -148,7 +224,8 @@ export async function installExchange(studio, host, context, signal) {
     }
     const form=node('fieldset');
     form.append(node('legend','Offer documents'),labeled('Recipient account ID',recipient),labeled('Delivery title',title),
-      selected,button('Choose file',()=>run(add)),button('Offer documents',()=>run(send)));
+      selected,button(catalog?'Choose saved originals':'Choose file',()=>run(catalog?chooseOriginals:add)),
+      options,button('Offer documents',()=>run(send)));
     body.append(form,node('h2','Deliveries'),button('Refresh deliveries',()=>run(()=>refresh())),list,more);
     panel.append(node('h2','Document exchange'),node('p','Your account ID is '+context.owner),status,body,button('Close',end));
     studio.element.append(panel);panel.showModal();run(()=>refresh());

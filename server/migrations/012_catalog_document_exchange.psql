@@ -1,0 +1,94 @@
+BEGIN;
+
+-- Select original descriptors from the accepted snapshot. Preview images
+-- cannot be sent in place of their originals, even with a known digest.
+CREATE FUNCTION webos_records.project_originals(owner_id text,project_id uuid,expected text)
+RETURNS TABLE(key text,name text,digest text,size integer)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT f.attachment_id||'/'||f.filename,f.filename,f.digest,octet_length(c.bytes)
+    FROM webos_records.snapshot s JOIN webos_records.attachment_file f USING(snapshot)
+    JOIN webos_files.content c USING(digest)
+    WHERE (s.owner_subject,s.item,s.item::text||'.'||s.ordinal)=(owner_id,project_id,expected)
+      AND EXISTS(SELECT FROM webos_records.attachment a
+                 WHERE (a.snapshot,a.attachment_id,a.filename)=(f.snapshot,f.attachment_id,f.filename))
+      AND f.filename ~* '\.(csv|tsv|pdf|png|jpg|jpeg|webp)$'
+      AND octet_length(f.filename) BETWEEN 1 AND 255 AND left(f.filename,1)<>'.' AND f.filename !~ '[%?#]'
+      AND octet_length(c.bytes) BETWEEN 1 AND 16777216;
+$$;
+
+CREATE FUNCTION webos_records.list_project_originals(project_id uuid,expected text,after_key text)
+RETURNS TABLE(key text,name text,digest text,size integer)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.require_app_project('records/1-json-1','read'); current_token text;
+BEGIN
+    SELECT p.id::text||'.'||p.ordinal INTO current_token FROM webos_files.current_app_project p
+    WHERE (p.subject,p.id,p.codec)=(who,project_id,'records/1-json-1');
+    IF NOT FOUND THEN RAISE EXCEPTION 'Project unavailable' USING ERRCODE='WF404'; END IF;
+    IF current_token IS DISTINCT FROM expected THEN RAISE EXCEPTION 'Selected project changed' USING ERRCODE='WF409'; END IF;
+    RETURN QUERY SELECT f.* FROM webos_records.project_originals(who,project_id,expected) f
+    WHERE after_key IS NULL OR f.key COLLATE "C">after_key COLLATE "C" ORDER BY f.key COLLATE "C" LIMIT 65;
+END;
+$$;
+
+CREATE FUNCTION webos_records.issue_project_originals(nonce uuid,address text,title text,project_id uuid,edition text,selected text[])
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.require_app_project('records/1-json-1','read'); files jsonb;
+BEGIN
+    IF cardinality(selected) NOT BETWEEN 1 AND 16 OR selected IS NULL THEN
+        RAISE EXCEPTION 'Choose between one and sixteen originals' USING ERRCODE='22023';
+    END IF;
+    IF NOT EXISTS (SELECT FROM webos_files.app_project
+          WHERE (subject,id,codec)=(who,project_id,'records/1-json-1')) THEN
+        RAISE EXCEPTION 'Project unavailable' USING ERRCODE='WF404';
+    END IF;
+    PERFORM FROM webos_files.app_preview WHERE subject=address AND app='records' FOR SHARE;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Records recipient unavailable' USING ERRCODE='42501'; END IF;
+    SELECT jsonb_agg(jsonb_build_object('key',p.key,'name',p.name,'digest',p.digest) ORDER BY selected.pos)
+      INTO files FROM unnest(selected) WITH ORDINALITY selected(key,pos)
+      JOIN webos_records.project_originals(who,project_id,edition) p USING(key);
+    IF jsonb_array_length(files) IS DISTINCT FROM cardinality(selected) THEN
+        RAISE EXCEPTION 'Selected original unavailable in this edition' USING ERRCODE='WF409';
+    END IF;
+    RETURN webos_exchange.issue_originals('records','records/1-json-1',nonce,address,title,project_id,edition,files);
+END;
+$$;
+
+CREATE FUNCTION webos_records.accept_project_originals(target uuid,manifest text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+BEGIN
+    PERFORM webos_records.exchange_actor();
+    RETURN webos_exchange.accept_originals('records',target,manifest);
+END;
+$$;
+
+CREATE FUNCTION webos_records.read_project_original(target uuid,manifest text,attachment_position integer)
+RETURNS TABLE(filename text,digest text,body bytea)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+BEGIN
+    PERFORM webos_records.exchange_actor();
+    RETURN QUERY SELECT f.* FROM webos_exchange.read_original('records',target,manifest,attachment_position) f;
+END;
+$$;
+
+CREATE FUNCTION webos_records.acknowledge_project_documents(target uuid,manifest text,project_id uuid,edition text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_records.exchange_actor();
+BEGIN
+    IF project_id IS NULL OR split_part(edition,'.',1) IS DISTINCT FROM project_id::text OR
+           NOT EXISTS(SELECT FROM webos_files.app_project p WHERE (p.subject,p.id,p.codec)=(who,project_id,'records/1-json-1')) THEN
+        RAISE EXCEPTION 'Expected a saved Records project' USING ERRCODE='42501';
+    END IF;
+    PERFORM webos_records.exchange_book(who,edition);
+    RETURN webos_exchange.confirm_review('records',target,manifest,NULL,project_id,'records/1-json-1',edition);
+END;
+$$;
+
+REVOKE ALL ON FUNCTION webos_records.project_originals(text,uuid,text),
+    webos_records.list_project_originals(uuid,text,text),webos_records.issue_project_originals(uuid,text,text,uuid,text,text[]),
+    webos_records.accept_project_originals(uuid,text),webos_records.read_project_original(uuid,text,integer),
+    webos_records.acknowledge_project_documents(uuid,text,uuid,text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION
+    webos_records.list_project_originals(uuid,text,text),webos_records.issue_project_originals(uuid,text,text,uuid,text,text[]),
+    webos_records.accept_project_originals(uuid,text),webos_records.read_project_original(uuid,text,integer),
+    webos_records.acknowledge_project_documents(uuid,text,uuid,text) TO :"files_role";
+COMMIT;

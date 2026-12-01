@@ -1,10 +1,29 @@
 """Native Records projects and addressed documents over the signed WebOS Files gateway."""
+import base64
 import json
 import re
 from uuid import UUID
 
-from webos_storage.team_projects import TEAM_FIELDS, dispatch_project
+from webos_storage.team_projects import TEAM_CATALOG_FIELDS, TEAM_FIELDS, dispatch_project
 from webos_storage.policy import Denied, exact, parts
+
+MAX_PROJECT_BYTES = 32 * 1024 * 1024
+PROJECT_FIELDS = {
+    'project-list': ('after',),
+    'project-open': ('project','expectedRevision'),
+    'project-save': ('project','title','expectedRevision','data'),
+}
+EXCHANGE_FIELDS = {
+    'deliveries': ('after',),
+    'offer-documents': ('requestId','recipient','label','path','revision','files'),
+    'receive-documents': ('offer','manifestSHA256','folder'),
+    'acknowledge-documents': ('offer','manifestSHA256','path','revision'),
+    'project-originals': ('project','revision','after'),
+    'offer-project-originals': ('requestId','recipient','label','project','revision','originals'),
+    'accept-project-originals': ('offer','manifestSHA256'),
+    'read-project-original': ('offer','manifestSHA256','position'),
+    'acknowledge-project-documents': ('offer','manifestSHA256','project','revision'),
+}
 
 
 def read_native_project(db, names, item, ordinal):
@@ -20,28 +39,85 @@ def identifier(value):
 
 def revision(value):
     if not isinstance(value,str) or not re.fullmatch(r'[0-9a-f-]{36}\.[1-9][0-9]{0,18}',value):
-        raise Denied('Expected an accepted Files revision')
+        raise Denied('Expected an accepted Records revision')
     identifier(value.split('.',1)[0])
     return value
 
 
+def original_key(value):
+    if not isinstance(value,str) or not re.fullmatch(r'att[A-Za-z0-9]{14}/[^/\\\x00-\x1f\x7f]{1,255}',value):
+        raise Denied('Choose an original attachment')
+    return value
+
+
+def accepted_project(request, field='revision'):
+    item = identifier(request['project'])
+    edition = revision(request[field])
+    if not edition.startswith(item + '.'):
+        raise Denied('The revision must identify the selected project')
+    return item, edition
+
+
+def project_receipt(row):
+    item,title,edition,digest,size = row[:5]
+    return {'id':str(item),'title':title,'acceptedRevision':edition,'sha256':digest,'bytes':size}
+
+
+def project_request(store,principal,request):
+    op = request['operation']
+    exact(request, ('operation','resource',*PROJECT_FIELDS[op]))
+    if op == 'project-list':
+        after = request['after']
+        with store.tree(principal) as db:
+            rows = db.execute('SELECT * FROM webos_records.list_projects(%s)',
+                              (None if after is None else identifier(after),)).fetchall()
+        return {'projects':[project_receipt(r) for r in rows[:64]],'next':str(rows[63][0]) if len(rows)>64 else None}
+    item, expected = identifier(request['project']), request['expectedRevision']
+    if expected is not None:
+        item, expected = accepted_project(request, 'expectedRevision')
+    if op == 'project-open':
+        with store.tree(principal) as db:
+            row = db.execute('SELECT * FROM webos_records.open_project(%s,%s)',(item,expected)).fetchone()
+        return {**project_receipt(row),'data':base64.b64encode(row[5]).decode('ascii')}
+    title, encoded = request['title'], request['data']
+    if not isinstance(title,str) or not 1<=len(title)<=120 or title!=title.strip():
+        raise Denied('Enter a Records project name')
+    if not isinstance(encoded,str) or not 0<len(encoded)<=4*((MAX_PROJECT_BYTES+2)//3):
+        raise Denied('Expected a bounded Records project')
+    try:
+        data = base64.b64decode(encoded,validate=True)
+    except ValueError:
+        raise Denied('Invalid Records project encoding') from None
+    with store.mutation(principal) as db:
+        row = db.execute('SELECT * FROM webos_records.save_project(%s,%s,%s,%s)',(item,title,expected,data)).fetchone()
+    return project_receipt(row)
+
+
 def dispatch(store, principal, request):
     operation = request.get('operation')
-    if isinstance(operation,str) and operation in TEAM_FIELDS:
-        return dispatch_project(store,principal,request,app='records')
-    fields = {'deliveries': ('after',), 'offer-documents': ('requestId','recipient','label','path','revision','files'),
-              'receive-documents': ('offer','manifestSHA256','folder'),
-              'acknowledge-documents': ('offer','manifestSHA256','path','revision')}
-    if request.get('resource') != 'records' or not isinstance(operation,str) or operation not in fields:
+    if request.get('resource') != 'records' or not isinstance(operation,str):
         raise Denied('Unknown Records command')
-    exact(request, ('operation','resource',*fields[operation]))
+    if operation in TEAM_FIELDS or operation in TEAM_CATALOG_FIELDS:
+        return dispatch_project(store,principal,request,app='records',catalog_projects=True)
+    if operation in PROJECT_FIELDS:
+        return project_request(store,principal,request)
+    if operation not in EXCHANGE_FIELDS:
+        raise Denied('Unknown Records command')
+    exact(request, ('operation','resource',*EXCHANGE_FIELDS[operation]))
     with store.tree(principal) as db:
         if operation == 'deliveries':
             after = request['after']
             rows = db.execute('SELECT * FROM webos_records.document_deliveries(%s)',
                               (None if after is None else identifier(after),)).fetchall()
             return {'deliveries':[r[0] for r in rows[:50]], 'after':rows[49][0]['id'] if len(rows)>50 else None}
-        if operation == 'offer-documents':
+        if operation == 'project-originals':
+            item,edition = accepted_project(request)
+            after = request['after']
+            rows = db.execute('SELECT * FROM webos_records.list_project_originals(%s,%s,%s)',
+                              (item,edition,None if after is None else original_key(after))).fetchall()
+            return {'originals':[dict(key=k,name=n,sha256=d,size=s) for k,n,d,s in rows[:64]],
+                    'after':rows[63][0] if len(rows)>64 else None}
+        if operation in ('offer-documents','offer-project-originals'):
             recipient = request['recipient']
             if not isinstance(recipient,str) or not recipient.startswith('user:'):
                 raise Denied('An immutable recipient account is required')
@@ -49,6 +125,17 @@ def dispatch(store, principal, request):
             label = request['label']
             if not isinstance(label,str) or not 1<=len(label)<=160 or label!=label.strip():
                 raise Denied('Enter a delivery title')
+            if operation == 'offer-project-originals':
+                item,edition = accepted_project(request)
+                originals = request['originals']
+                if not isinstance(originals,list) or not 1<=len(originals)<=16:
+                    raise Denied('Choose between one and sixteen originals')
+                keys = [original_key(value) for value in originals]
+                if len(set(keys))!=len(keys):
+                    raise Denied('Choose distinct originals')
+                result, = db.execute('SELECT webos_records.issue_project_originals(%s,%s,%s,%s,%s,%s)',
+                    (identifier(request['requestId']),recipient,label,item,edition,keys)).fetchone()
+                return {'delivery':result}
             items = request['files']
             if not isinstance(items,list) or not 1<=len(items)<=16:
                 raise Denied('Choose between one and sixteen documents')
@@ -67,6 +154,18 @@ def dispatch(store, principal, request):
             if operation == 'receive-documents':
                 result, = db.execute('SELECT webos_records.receive_documents(%s,%s,%s)',
                                      (offer,digest,list(parts(request['folder'])))).fetchone()
+            elif operation == 'accept-project-originals':
+                result, = db.execute('SELECT webos_records.accept_project_originals(%s,%s)',(offer,digest)).fetchone()
+            elif operation == 'read-project-original':
+                position = request['position']
+                if type(position) is not int or not 1<=position<=16:
+                    raise Denied('Choose an original from the delivery')
+                filename,checksum,data = db.execute('SELECT * FROM webos_records.read_project_original(%s,%s,%s)',
+                                                     (offer,digest,position)).fetchone()
+                return {'name':filename,'sha256':checksum,'data':base64.b64encode(data).decode('ascii')}
+            elif operation == 'acknowledge-project-documents':
+                result, = db.execute('SELECT webos_records.acknowledge_project_documents(%s,%s,%s,%s)',
+                    (offer,digest,*accepted_project(request))).fetchone()
             else:
                 result, = db.execute('SELECT webos_records.acknowledge_documents(%s,%s,%s,%s)',
                     (offer,digest,list(parts(request['path'])),revision(request['revision']))).fetchone()

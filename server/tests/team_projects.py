@@ -12,9 +12,10 @@ import uuid
 import psycopg
 
 
-def verify(database, opening, *, generated=False):
-    fixture = 'generated' if generated else 'team_'
-    assert re.fullmatch(r'webos_qa_records_'+fixture+r'\d{2}', database)
+def verify(database, opening, *, generated=False, catalog=False):
+    fixture = 'catalog' if catalog else 'generated' if generated else 'team_'
+    assert re.fullmatch(r'webos_qa_records_'+fixture+r'\d{2}', database) or (
+        generated and re.fullmatch(r'webos_qa_records_catalog\d{2}',database))
     db=psycopg.connect(dbname=database)
     sql=db.execute
     checks=[]
@@ -57,6 +58,9 @@ def verify(database, opening, *, generated=False):
     try:
         manager,worker,other=actor(),actor(),actor()
         epochs=sql('SELECT t.epoch::text,a.epoch::text FROM webos_files.tree_authority t CROSS JOIN webos_files.admission_authority a').fetchone()
+        if catalog:
+            verify_catalog(sql,one,signin,reject,checks,opening,manager,worker,other)
+            return checks
         team=uuid.uuid4(); name='Vale.records'; personal='Worker.records'
         signin(manager)
         one('SELECT webos_teams.create_business(%s,%s)',team,'Vale Homes')
@@ -217,6 +221,83 @@ def verify(database, opening, *, generated=False):
         return checks
     finally:
         db.rollback();db.close()
+
+
+def verify_catalog(sql,one,signin,reject,checks,opening,manager,worker,other):
+    team,owner_item=uuid.uuid4(),uuid.uuid4()
+    def save(item,title,doc,expected=None):
+        return sql('SELECT * FROM webos_records.save_project(%s,%s,%s,%s)',
+                   (item,title,expected,json.dumps(doc).encode())).fetchone()
+    def share(level,expected):
+        return one("SELECT webos_teams.share_app_document('records',%s,%s,%s,%s,%s)",
+                   team,owner_item,expected,worker[0],level)
+    def collect(name='Vale working copy',request=None):
+        return one("SELECT webos_teams.take_app_document('records',%s,%s,%s,%s)",
+                   team,target,name,request or uuid.uuid4())
+    def submit(item,local,base):
+        return one("SELECT webos_teams.submit_app_document('records',%s,%s,%s,%s,%s)",team,target,item,local,base)
+    def read(item,revision=None):
+        return sql('SELECT * FROM webos_records.open_project(%s,%s)',(item,revision)).fetchone()
+
+    signin(manager)
+    one('SELECT webos_teams.create_business(%s,%s)',team,'Vale Homes')
+    base=save(owner_item,'Vale Records',opening)
+    reject('current membership is required','42501',lambda:share('read',base[2]))
+    one('SELECT webos_teams.set_worker(%s,%s,true)',team,worker[0])
+    target=share('read',base[2])
+    assert share('read',base[2])==target
+    assert sql("SELECT * FROM webos_teams.app_document_grants('records',%s,%s)",(team,owner_item)).fetchall()==[(worker[0],'read')]
+    signin(other)
+    assert not sql("SELECT * FROM webos_teams.document_sources('records')").fetchall()
+    reject('unrelated account cannot collect a known team project','42501',collect)
+    reject('unrelated account cannot open the catalog ID','WF404',lambda:read(owner_item))
+    signin(worker)
+    assert sql("SELECT name,permission,catalog FROM webos_teams.document_sources('records')").fetchall()==[('Vale Records','read',True)]
+    request=uuid.uuid4()
+    item=collect(request=request)
+    assert item==collect(request=request)
+    reject('working copy retry cannot change its title','WF409',lambda:collect('Other title',request))
+    worker_copy=read(item)
+    assert worker_copy[3]==base[3] and json.loads(worker_copy[5])==opening
+    assert sql("SELECT project,base_revision,permission FROM webos_teams.app_document_copy('records',%s)",(item,)).fetchone()==(target,base[2],'read')
+    edited=copy.deepcopy(opening);edited['doc']['name']='Assigned worker amendment'
+    draft=save(item,'Vale working copy',edited,worker_copy[2])
+    reject('read grant cannot submit a changed copy','42501',lambda:submit(item,draft[2],base[2]))
+    signin(manager);share('edit',base[2]);signin(worker)
+    accepted=submit(item,draft[2],base[2])
+    assert accepted==f'{owner_item}.2' and submit(item,draft[2],base[2])==accepted
+    assert submit(item,draft[2],accepted)==accepted
+    other_copy=save(uuid.uuid4(),'Unrelated personal copy',edited)
+    reject('unrelated personal copy cannot submit','42501',lambda:submit(other_copy[0],other_copy[2],accepted))
+    signin(manager)
+    received=read(owner_item,accepted)
+    assert received[3]==draft[3] and json.loads(received[5])==edited
+    newer=copy.deepcopy(edited);newer['doc']['name']='Accepted manager correction'
+    current=save(owner_item,'Vale Records renamed',newer,accepted)
+    signin(worker)
+    assert sql("SELECT name,permission FROM webos_teams.document_sources('records')").fetchall()==[('Vale Records renamed','edit')]
+    pending=copy.deepcopy(edited);pending['doc']['name']='Local worker edit'
+    latest=save(item,'Vale working copy',pending,draft[2])
+    reject('stale base preserves newer project and local draft','WF409',lambda:submit(item,latest[2],accepted))
+    assert json.loads(read(item)[5])==pending and json.loads(read(collect('Fresh'))[5])==newer
+    signin(manager);share('none',current[2]);signin(worker)
+    assert not sql("SELECT * FROM webos_teams.document_sources('records')").fetchall()
+    reject('revoked grant rejects new copies','42501',collect)
+    reject('revoked grant rejects an accepted retry','42501',lambda:submit(item,draft[2],base[2]))
+    assert json.loads(read(item)[5])==pending
+    signin(manager);share('edit',current[2])
+    one('SELECT webos_teams.set_worker(%s,%s,false)',team,worker[0])
+    one('SELECT webos_teams.set_worker(%s,%s,true)',team,worker[0])
+    signin(worker)
+    assert not sql("SELECT * FROM webos_teams.document_sources('records')").fetchall()
+    sql('RESET ROLE')
+    assert one('''SELECT count(*) FROM webos_files.revision WHERE (subject,id,ordinal,actor)=(%s,%s,2,%s)
+                  AND opaque_digest IS NULL AND codec='records/1-json-1' ''',manager[0],owner_item,worker[0])==1
+    assert not one('SELECT EXISTS(SELECT FROM webos_files.location WHERE id=ANY(%s))',[owner_item,item])
+    checks.extend(['Catalog working copy and accepted edit share the same canonical bytes',
+                   'Approval and retry retained exact actor and revision',
+                   'Catalog titles can change while grants stay with the project',
+                   'Withdrawal and re-enrollment require an explicit new grant'])
 
 if __name__=='__main__':
     results=verify(sys.argv[1],json.loads(base64.b64decode(os.environ['WEBOS_TEAM_RECORDS'])))

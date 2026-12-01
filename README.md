@@ -2,9 +2,9 @@
 
 Create connected tables, import CSV data, and link records across tables. Open **Office → Records** to work on a base. Attach documents directly to records and switch views to organize the same data.
 
-Save a `.records` project in **My files** and reopen the base from Files. The editor runs in the browser. Signed-in saves commit the schema, records, views and attachment references to PostgreSQL. My files generates an editable `.records` document when you open or download a revision. [Storage and recovery](WEBOS.md#signed-in-storage-and-recovery)
+Sign in and use **New**, **Open** and **Save** inside Records. Saves commit the schema, records, views and attachment references to PostgreSQL. **Download** exports an editable `.records` backup. **Import Records backup** opens that format, and **Open from My files** opens an existing workspace file. [Storage and recovery](WEBOS.md#signed-in-storage-and-recovery)
 
-On ksu.codes, Records is available to designated preview accounts. In **Document exchange**, send selected documents to another enrolled account. The recipient accepts copies into their own My files and can acknowledge the saved project they reviewed. In **Team projects**, a manager can share a saved base with a business member. The worker saves an editable copy in their own Files. A worker with edit permission can submit that copy back to the manager. Physical-phone qualification is pending. [Team workflow](WEBOS.md#team-projects-preview) · [Deployed WebOS release](https://github.com/CC-David-CC/WebOS/commit/9f9e562613db1128bb80086fcba8488cf0e7e8bc)
+On ksu.codes, Records is available to designated preview accounts. In **Document exchange**, send selected originals from a saved project to an enrolled account. The recipient can accept the offer, import a CSV, download other originals and acknowledge their reviewed project. In **Team projects**, an assigned worker can open their working copy from Records. An edit grant lets them submit the saved change to the manager. [Exchange workflow](WEBOS.md#document-exchange-preview) · [Team workflow](WEBOS.md#team-projects-preview)
 
 With Node 24.22.3, run `npm ci`, `npm test -- --maxWorkers=2`, and `npm run build` from a clean checkout. The JavaScript editor mounts in the WebOS Desktop document host. [Integration and review notes](WEBOS.md)
 

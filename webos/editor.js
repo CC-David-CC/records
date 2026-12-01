@@ -46,7 +46,13 @@ window.webosProject = {
   async startSession(identity) { username = identity.displayName; await openBase(null); },
   project_identity:() => page.base.id,
   project_dirty:() => page.base.version !== cleanVersion,
+  async new_project() { await openBase(null); },
   async open_project(name,bytes) { await openBase(decodeProject(bytes)); return true; },
+  async import_project(bytes) {
+    await openBase(decodeProject(bytes));
+    cleanVersion = null;
+    page.renderStatus();
+  },
   async project_snapshot() {
     const revision = String(page.base.version);
     return {bytes:await encodeProject(page.base,page.store), revision};

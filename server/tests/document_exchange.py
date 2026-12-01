@@ -1,4 +1,5 @@
 """Exercise addressed copies and their acknowledgements using the restricted Files role."""
+from base64 import b64encode
 from contextlib import contextmanager
 import hashlib
 import json
@@ -9,7 +10,7 @@ from uuid import uuid4
 import psycopg
 
 
-def rehearse(database, project, csv_bytes, pdf_bytes):
+def rehearse(database, project, csv_bytes, pdf_bytes, *, image=None):
     if not database.startswith('webos_qa_'):
         raise ValueError('Disposable rehearsal database required')
     with psycopg.connect(dbname=database) as db:
@@ -51,6 +52,10 @@ def rehearse(database, project, csv_bytes, pdf_bytes):
         def confirm(receipt,names,r): return sql('SELECT webos_records.acknowledge_documents(%s,%s,%s,%s)',
                 (*manifest(receipt),names,token(r))).fetchone()[0]
         def inbox(): return [o[0]['id'] for o in sql('SELECT * FROM webos_records.document_deliveries(NULL)')]
+        if image is not None:
+            rehearse_catalog(sql,actor,denied,inbox,subjects,project,csv_bytes,pdf_bytes,image)
+            db.rollback()
+            return
         stem='Exchange-'+uuid4().hex
         book=[stem+'.records']
         note=[stem+'-private.txt']
@@ -122,3 +127,115 @@ def rehearse(database, project, csv_bytes, pdf_bytes):
         assert counts==(2,2,1,1)
         db.rollback()
         print('Three non-owner sessions. Two immutable file copies, one acceptance and one acknowledged project edition. Wrong landlord, sender acceptance, modified manifest, occupied destination, stale source and stale acknowledgement refused.')
+
+
+def rehearse_catalog(sql,actor,denied,inbox,subjects,project,csv_bytes,pdf_bytes,image):
+    sender,recipient,other=subjects
+    names=('WP-17.csv','WP-17.pdf','House04-leak.png')
+    originals=tuple(zip(names,('text/csv','application/pdf','image/png'),(csv_bytes,pdf_bytes,image)))
+    origin,destination=uuid4(),uuid4()
+    tag=uuid4().hex
+    nonce=uuid4()
+    edited=json.loads(project)
+    table=edited['doc']['tables'][0]
+    attachment_field='fld99999999999997'
+    table['fields'].append({'id':attachment_field,'name':'Original documents','type':'attachment','options':{}})
+    rows=edited['records'][table['id']]
+    entries=[]
+    keys=[]
+    for index,(name,media,body) in enumerate(originals,1):
+        attachment=f'att{index:014d}'
+        key=attachment+'/'+name
+        path='bases/'+edited['doc']['id']+'/files/'+key
+        keys.append(key)
+        entries.append(dict(id=attachment,name=name,type=media,size=len(body),path=path))
+        edited['attachments'][path]={'type':media,'base64':b64encode(body).decode()}
+    rows[0]['c'][attachment_field]=entries
+    digest=lambda body:hashlib.sha256(body).hexdigest()
+
+    def save(item,doc,expected=None):
+        raw=json.dumps(doc).encode() if isinstance(doc,dict) else doc
+        return sql('SELECT * FROM webos_records.save_project(%s,%s,%s,%s)',
+                   (item,'Records '+tag,expected,raw)).fetchone()
+
+    def issue(selected=keys,edition=None,request=nonce):
+        return sql('SELECT webos_records.issue_project_originals(%s,%s,%s,%s,%s,%s)',
+                   (request,recipient,'House 04 · WO-17 · WP-17',origin,edition or base[2],selected)).fetchone()[0]
+
+    def accept(offer,digest=None):
+        return sql('SELECT webos_records.accept_project_originals(%s,%s)',
+                   (offer['id'],digest or offer['manifestSHA256'])).fetchone()[0]
+
+    def read(offer,pos):
+        return sql('SELECT * FROM webos_records.read_project_original(%s,%s,%s)',
+                   (offer['id'],offer['manifestSHA256'],pos)).fetchone()
+
+    def acknowledge(offer,edition):
+        return sql('SELECT webos_records.acknowledge_project_documents(%s,%s,%s,%s)',
+                   (offer['id'],offer['manifestSHA256'],destination,edition)).fetchone()[0]
+
+    with actor(sender):
+        base=save(origin,edited)
+        assert save(origin,edited)==base
+        assert json.loads(sql('SELECT body FROM webos_records.open_project(%s,%s)',(origin,base[2])).fetchone()[0])==edited
+        assert [row[0] for row in sql('SELECT * FROM webos_records.list_project_originals(%s,%s,%s)',
+                                      (origin,base[2],keys[0]))]==keys[1:]
+        denied('WF409',lambda:issue(['att00000000000009/unknown.pdf']))
+        receipt=issue()
+        assert receipt['originRevision']==base[2] and receipt['id'] in inbox()
+        assert [(r['attachmentKey'],r['name'],r['sha256']) for r in receipt['files']]==[
+            (key,name,digest(body)) for key,(name,_,body) in zip(keys,originals,strict=True)]
+        assert issue()==receipt
+        denied('WF409',lambda:issue(list(reversed(keys))))
+        denied('42501',lambda:accept(receipt))
+        denied('42501',lambda:read(receipt,1))
+        assert 'acceptedAt' in receipt and receipt['acceptedAt'] is None
+        edited['doc']['name']='Changed after offering'
+        current=save(origin,edited,base[2])
+        assert current[2]!=base[2] and issue()==receipt
+        denied('WF409',lambda:issue(request=uuid4()))
+        named=issue(edition=current[2],request=uuid4())
+        denied('WF409',lambda:save(origin,edited,base[2]))
+    with actor(other):
+        collision=save(uuid4(),project)
+        assert 'Records '+tag==collision[1] and receipt['id'] not in inbox()
+        denied('WF404',lambda:sql('SELECT * FROM webos_records.open_project(%s,NULL)',(origin,)))
+        denied('42501',lambda:accept(receipt))
+        denied('42501',lambda:read(receipt,1))
+        denied('42501',lambda:sql('SELECT * FROM webos_exchange.original'))
+        denied('42501',lambda:sql('SELECT * FROM webos_exchange.payload_info'))
+    with actor(recipient):
+        dest=save(destination,project)
+        assert receipt['id'] in inbox()
+        denied('WF409',lambda:acknowledge(receipt,dest[2]))
+        denied('WF409',lambda:read(receipt,1))
+        denied('WF409',lambda:accept(receipt,'0'*64))
+        accepted=accept(receipt)
+        assert accept(receipt)==accepted and accepted['acceptedAt'] and accepted['acceptedFiles']==[]
+        for position,(name,_,body) in enumerate(originals,1):
+            assert read(receipt,position)==(name,digest(body),body)
+            denied('WF404',lambda:sql('SELECT * FROM webos_files.file_info(%s)',([name],)))
+        denied('WF404',lambda:read(receipt,4))
+        review=json.loads(project)
+        review['doc']['name']='Reviewed catalog receipt'
+        changed=dict(review,doc=dict(review['doc'],id='app00000000000009'))
+        denied('22023',lambda:save(destination,changed,dest[2]))
+        saved=save(destination,review,dest[2])
+        denied('WF409',lambda:acknowledge(receipt,dest[2]))
+        ack=acknowledge(receipt,saved[2])
+        assert (ack['reviewRevision'],ack['reviewSHA256'])==(saved[2],saved[3])
+        save(destination,project,saved[2])
+        assert acknowledge(receipt,saved[2])==ack
+        denied('WF409',lambda:acknowledge(receipt,dest[2]))
+        folder=['Catalog transfer '+tag]
+        sql('SELECT webos_files.make_directory(%s)',(folder,))
+        optional,=sql('SELECT webos_records.receive_documents(%s,%s,%s)',
+                       (named['id'],named['manifestSHA256'],folder)).fetchone()
+        for (name,_,body),entry in zip(originals,optional['acceptedFiles'],strict=True):
+            assert entry['name']==name and entry['sha256']==digest(body)
+    with actor(sender):
+        assert issue()==ack
+    assert sql('SELECT count(*) FROM webos_exchange.original WHERE digest=ANY(%s)',
+               ([digest(body) for _,_,body in originals],)).fetchone()==(6,)
+    assert sql('SELECT count(*) FROM webos_exchange.received_file WHERE offer=%s',(receipt['id'],)).fetchone()==(0,)
+    print('Catalog exchange passed. Three exact originals, one acceptance, an immutable review receipt, stale and unrelated account denials, and an optional My Files copy.')

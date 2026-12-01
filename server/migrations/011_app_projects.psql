@@ -1,0 +1,51 @@
+BEGIN;
+
+CREATE FUNCTION webos_records.list_projects(after_id uuid)
+RETURNS TABLE(id uuid,title text,revision text,digest text,size bigint)
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT * FROM webos_files.list_app_projects('records/1-json-1',after_id);
+$$;
+
+CREATE FUNCTION webos_records.open_project(project_id uuid,expected text)
+RETURNS TABLE(id uuid,title text,revision text,digest text,size bigint,body bytea)
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT * FROM webos_files.open_app_project('records/1-json-1',project_id,expected);
+$$;
+
+CREATE FUNCTION webos_records.save_project(project_id uuid,project_title text,expected text,body bytea)
+RETURNS TABLE(id uuid,title text,revision text,digest text,size bigint)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE saved record;
+BEGIN
+    IF body IS NULL OR octet_length(body) NOT BETWEEN 1 AND 33554432 THEN
+        RAISE EXCEPTION 'Expected a Records project of at most 32 MiB' USING ERRCODE='22023';
+    END IF;
+    SELECT * INTO STRICT saved
+        FROM webos_files.save_app_project('records/1-json-1',project_id,project_title,expected,body);
+    IF saved.size>33554432 THEN
+        RAISE EXCEPTION 'Generated Records project exceeds 32 MiB' USING ERRCODE='22023';
+    END IF;
+    RETURN QUERY SELECT saved.id,saved.title,saved.revision,saved.digest,saved.size;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION webos_records.write_edition(owner_id text,file_id uuid,edition bigint,doc jsonb) RETURNS void
+LANGUAGE plpgsql SET search_path=pg_catalog SET jit=off AS $$
+BEGIN
+    IF EXISTS(SELECT FROM webos_files.app_project p JOIN webos_records.snapshot s
+        ON (p.subject,p.id)=(s.owner_subject,s.item)
+        WHERE (p.subject,p.id,s.ordinal)=(owner_id,file_id,edition-1)
+          AND s.base_id IS DISTINCT FROM doc#>>'{doc,id}') THEN
+        RAISE EXCEPTION 'The accepted Records project identity cannot change' USING ERRCODE='22023';
+    END IF;
+    PERFORM webos_records.load_native(owner_id,file_id,edition,doc);
+EXCEPTION WHEN data_exception OR integrity_constraint_violation THEN
+    RAISE EXCEPTION 'Invalid Records project' USING ERRCODE='22023';
+END;
+$$;
+
+REVOKE ALL ON FUNCTION webos_records.list_projects(uuid),webos_records.open_project(uuid,text),
+    webos_records.save_project(uuid,text,text,bytea) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION webos_records.list_projects(uuid),webos_records.open_project(uuid,text),
+    webos_records.save_project(uuid,text,text,bytea) TO :"files_role";
+COMMIT;
