@@ -1,6 +1,7 @@
 """Exercise addressed copies and their acknowledgements using the restricted Files role."""
 from base64 import b64encode
 from contextlib import contextmanager
+from copy import deepcopy
 import hashlib
 import json
 import secrets
@@ -10,13 +11,21 @@ from uuid import uuid4
 import psycopg
 
 
-def rehearse(database, project, csv_bytes, pdf_bytes, *, image=None, registered=False, retirement=False):
+def rehearse(database, project, csv_bytes, pdf_bytes, *, image=None, registered=False, retirement=False,
+             cleanup=False, migration=None):
     if not database.startswith('webos_qa_'):
         raise ValueError('Disposable rehearsal database required')
-    if retirement and (not registered or database != 'webos_qa_retired_business01'):
+    if retirement and (not registered or database not in ('webos_qa_retired_business01',
+            'webos_qa_retired_property_package01', 'webos_qa_retired_records_package01')):
         raise ValueError('Use the isolated retirement restore with registered fixtures')
+    if (cleanup and not retirement) or (migration and not cleanup):
+        raise ValueError('Records cleanup requires a retirement rehearsal')
     with psycopg.connect(dbname=database) as db:
         sql=db.execute
+        if migration:
+            sql('SET LOCAL ROLE webos_live_migrator')
+            sql(migration)
+            sql('RESET ROLE')
         if registered:
             subjects = ['user:' + str(uuid4()) for _ in range(3)]
             for subject in subjects:
@@ -79,14 +88,24 @@ def rehearse(database, project, csv_bytes, pdf_bytes, *, image=None, registered=
                 assert sql('SELECT webos_credit.process_due(%s,%s)', (subject, due)).fetchone() == ('skipped',)
                 sql('RESET ROLE')
 
+        def sweep():
+            with db.transaction():
+                sql('SET LOCAL ROLE webos_live_renewal')
+                assert sql('SELECT rolsuper,rolbypassrls FROM pg_roles WHERE rolname=current_user').fetchone()==(False,False)
+                result, = sql('SELECT webos_credit.purge_retired_files(%s)', (sender,)).fetchone()
+                sql('RESET ROLE')
+            return result
+
         if registered:
-            with actor(sender):
-                denied('42501', inbox)
-            sql("INSERT INTO webos_files.released_app VALUES ('records')")
+            if not sql("SELECT 1 FROM webos_files.released_app WHERE app='records'").fetchone():
+                with actor(sender):
+                    denied('42501', inbox)
+                sql("INSERT INTO webos_files.released_app VALUES ('records')")
         if image is not None:
-            rehearse_catalog(sql,actor,denied,inbox,subjects,project,csv_bytes,pdf_bytes,image,retire if retirement else None)
+            rehearsal = rehearse_catalog(sql,actor,denied,inbox,subjects,project,csv_bytes,pdf_bytes,image,
+                                         retire if retirement else None,sweep if cleanup else None)
             db.rollback()
-            return
+            return rehearsal
         stem='Exchange-'+uuid4().hex
         book=[stem+'.records']
         note=[stem+'-private.txt']
@@ -157,23 +176,72 @@ def rehearse(database, project, csv_bytes, pdf_bytes, *, image=None, registered=
             (SELECT count(*) FROM webos_exchange.acknowledgement WHERE offer=%s)""",(receipt['id'],)*4).fetchone()
         assert counts==(2,2,1,1)
         if retirement:
+            if cleanup:
+                draft_body, draft_hash = private_draft(json.loads(project), stem)
+                with actor(sender):
+                    draft=write(book,json.dumps(draft_body).encode(),base)
+                    private=write(['Unsaved supplier review.records'],json.dumps(draft_body).encode())
+                # Reproduce a named Records import from before generated
+                # revisions became the default.
+                sql("DELETE FROM webos_files.project_extension WHERE extension='.records'")
+                with actor(sender):
+                    opaque=write(['Older supplier review.records'],json.dumps(draft_body).encode())
+                sql("INSERT INTO webos_files.project_extension VALUES('.records','records/1-json-1')")
+                assert sql('SELECT p.app,r.codec FROM webos_files.preview_item p JOIN webos_files.revision r USING(subject,id) '
+                           'WHERE (p.subject,p.id)=(%s,%s)',(sender,opaque[0])).fetchone()==('records',None)
+                origin_bytes, = sql('SELECT webos_files.revision_bytes(%s,%s,%s)',(sender,*base[:2])).fetchone()
             retire(sender)
-            sql('DELETE FROM webos_files.location WHERE subject=%s AND id=ANY(%s)',
-                (sender,[entry[0] for entry in (base,note_rev,first,second)]))
+            if cleanup:
+                result=sweep()
+                assert result['removed']==3 and result['preserved']==3 and result['deferred']==0,result
+                assert sql('SELECT ordinal FROM webos_records.snapshot WHERE owner_subject=%s ORDER BY ordinal',
+                           (sender,)).fetchall()==[(base[1],)]
+                assert not sql('SELECT FROM webos_files.revision WHERE (subject,id,ordinal)=(%s,%s,%s)',
+                               (sender,*draft[:2])).fetchone()
+                assert not sql('SELECT FROM webos_files.item WHERE subject=%s AND id=ANY(%s)',
+                               (sender,[private[0],opaque[0],note_rev[0]])).fetchone()
+                assert not sql('SELECT FROM webos_files.content WHERE digest=%s',(draft_hash,)).fetchone()
+                assert sql('SELECT webos_files.revision_bytes(%s,%s,%s)',(sender,*base[:2])).fetchone()==(origin_bytes,)
+                assert sweep()['content']==0
+            else:
+                sql('DELETE FROM webos_files.location WHERE subject=%s AND id=ANY(%s)',
+                    (sender,[entry[0] for entry in (base,note_rev,first,second)]))
             with actor(sender, ready=False):
                 denied('42501', inbox)
             with actor(recipient):
                 assert receive(receipt,[])==ack
                 assert confirm(receipt,book,accepted_book)==ack
+                if cleanup:
+                    for path,raw in ((csv,csv_bytes),(pdf,pdf_bytes)):
+                        received=[stem,*path]
+                        f=sql('SELECT * FROM webos_files.file_info(%s)',(received,)).fetchone()
+                        assert sql('SELECT webos_files.read_piece(%s,%s,%s,0,%s)',
+                                   (received,*f[:2],len(raw))).fetchone()==(raw,)
             with actor(other):
                 assert receipt['id'] not in inbox()
                 denied('42501',lambda:receive(receipt,[]))
             print('Named exchange retirement passed. Addressed copies and acknowledgement survived removal of the sender’s Files locations.')
+        sql('SET CONSTRAINTS ALL IMMEDIATE')
         db.rollback()
         print('Three non-owner sessions. Two immutable file copies, one acceptance and one acknowledged project edition. Wrong landlord, sender acceptance, modified manifest, occupied destination, stale source and stale acknowledgement refused.')
+        return {'sweep':result,'protectedSnapshots':1,'addressedOriginals':2} if cleanup else None
 
 
-def rehearse_catalog(sql,actor,denied,inbox,subjects,project,csv_bytes,pdf_bytes,image,retire=None):
+def private_draft(document,tag):
+    draft=deepcopy(document)
+    draft['doc']['name']='Private draft only '+tag
+    table,column=next((t,f['id']) for t in draft['doc']['tables'] for f in t['fields'] if f['type']=='attachment')
+    row=draft['records'][table['id']][0]['c']
+    attachment='att00000000009991'
+    name='unissued-review.txt'
+    path=f"bases/{draft['doc']['id']}/files/{attachment}/{name}"
+    payload=('Unissued review '+tag).encode()
+    row[column]=(row.get(column) or [])+[dict(id=attachment,name=name,type='text/plain',size=len(payload),path=path)]
+    draft['attachments'][path]={'type':'text/plain','base64':b64encode(payload).decode()}
+    return draft,hashlib.sha256(payload).hexdigest()
+
+
+def rehearse_catalog(sql,actor,denied,inbox,subjects,project,csv_bytes,pdf_bytes,image,retire=None,sweep=None):
     sender,recipient,other=subjects
     names=('WP-17.csv','WP-17.pdf','House04-leak.png')
     originals=tuple(zip(names,('text/csv','application/pdf','image/png'),(csv_bytes,pdf_bytes,image)))
@@ -222,8 +290,11 @@ def rehearse_catalog(sql,actor,denied,inbox,subjects,project,csv_bytes,pdf_bytes
         base=save(origin,edited)
         assert save(origin,edited)==base
         assert json.loads(sql('SELECT body FROM webos_records.open_project(%s,%s)',(origin,base[2])).fetchone()[0])==edited
+        listed=[row[0] for row in sql('SELECT * FROM webos_records.list_project_originals(%s,%s,NULL)',
+                                     (origin,base[2]))]
+        assert set(keys).issubset(listed) and listed==sorted(set(listed))
         assert [row[0] for row in sql('SELECT * FROM webos_records.list_project_originals(%s,%s,%s)',
-                                      (origin,base[2],keys[0]))]==keys[1:]
+                                      (origin,base[2],keys[0]))]==[key for key in listed if key>keys[0]]
         denied('WF409',lambda:issue(['att00000000000009/unknown.pdf']))
         receipt=issue()
         assert receipt['originRevision']==base[2] and receipt['id'] in inbox()
@@ -287,8 +358,60 @@ def rehearse_catalog(sql,actor,denied,inbox,subjects,project,csv_bytes,pdf_bytes
                (sender, origin, [digest(body) for _,_,body in originals])).fetchone()==(6,)
     assert sql('SELECT count(*) FROM webos_exchange.received_file WHERE offer=%s',(receipt['id'],)).fetchone()==(0,)
     if retire is not None:
+        if sweep is not None:
+            team=uuid4()
+            shared,private=uuid4(),uuid4()
+            draft_body,draft_hash=private_draft(edited,tag)
+            with actor(sender):
+                draft=save(origin,draft_body,current[2])
+                save(private,draft_body)
+                shared_old=save(shared,draft_body)
+                shared_book=save(shared,edited,shared_old[2])
+                sql('SELECT webos_teams.create_business(%s,%s)',(team,'Fictional repair shop'))
+                sql('SELECT webos_teams.set_worker(%s,%s,true)',(team,recipient))
+                target, = sql("SELECT webos_teams.share_app_document('records',%s,%s,%s,%s,'edit')",
+                              (team,shared,shared_book[2],recipient)).fetchone()
+                denied('42501', lambda:sql('SELECT webos_records.purge_private_project(%s,%s)',(sender,private)))
+            dangling, = sql('SELECT snapshot FROM webos_records.snapshot WHERE (owner_subject,item)=(%s,%s)',
+                            (sender,private)).fetchone()
+            sql('CREATE TABLE webos_records.qa_held_snapshot (id bigint REFERENCES webos_records.snapshot)')
+            sql('INSERT INTO webos_records.qa_held_snapshot VALUES (%s)',(dangling,))
+            expected={}
+            for item,ordinal in ((origin,1),(origin,2),(shared,2)):
+                expected[item,ordinal], = sql('SELECT webos_files.revision_bytes(%s,%s,%s)',
+                                               (sender,item,ordinal)).fetchone()
         retire(sender)
-        sql('DELETE FROM webos_files.app_project WHERE (subject,id)=(%s,%s)', (sender,origin))
+        if sweep is None:
+            sql('DELETE FROM webos_files.app_project WHERE (subject,id)=(%s,%s)', (sender,origin))
+        else:
+            result=sweep()
+            assert (result['deferred'],result['preserved'])==(1,2),result
+            assert sql('SELECT webos_records.read_edition(%s,%s,1)',(sender,private)).fetchone()==(draft_body,)
+            assert sql('SELECT count(*) FROM webos_files.content WHERE digest=%s',(draft_hash,)).fetchone()==(1,)
+            sql('DROP TABLE webos_records.qa_held_snapshot')
+            retry=sweep()
+            assert (retry['removed'],retry['deferred'],retry['content'])==(1,0,1),retry
+            assert not sql('SELECT FROM webos_files.content WHERE digest=%s',(draft_hash,)).fetchone()
+            assert not sql('SELECT FROM webos_files.app_project WHERE subject=%s',(sender,)).fetchone()
+            remaining=sql('SELECT item,ordinal FROM webos_records.snapshot WHERE owner_subject=%s',(sender,)).fetchall()
+            assert set(remaining)==expected.keys(),(remaining,draft)
+            for (item,ordinal),raw in expected.items():
+                assert sql('SELECT webos_files.revision_bytes(%s,%s,%s)',(sender,item,ordinal)).fetchone()==(raw,)
+            assert sweep()['content']==0
+            def take():
+                return sql("SELECT webos_teams.take_app_document('records',%s,%s,%s,%s)",
+                           (team,target,'Archived review',uuid4())).fetchone()[0]
+            with actor(recipient):
+                assert sql("SELECT permission FROM webos_teams.document_sources('records') WHERE project=%s",
+                           (target,)).fetchone()==('read',)
+                own=take()
+                assert sql('SELECT body FROM webos_records.open_project(%s,NULL)',(own,)).fetchone()==(expected[shared,2],)
+            with actor(other):
+                denied('42501', take)
+            sql('DELETE FROM webos_teams.member WHERE (business,subject)=(%s,%s)',(team,recipient))
+            with actor(recipient):
+                denied('42501', take)
+                assert sql('SELECT body FROM webos_records.open_project(%s,NULL)',(own,)).fetchone()==(expected[shared,2],)
         # Model issuance of the same login name to a new immutable subject.
         sender_name, = sql('SELECT username FROM webos_identity.account WHERE subject=%s', (sender,)).fetchone()
         sql('UPDATE webos_identity.account SET username=%s WHERE subject=%s',
@@ -310,3 +433,6 @@ def rehearse_catalog(sql,actor,denied,inbox,subjects,project,csv_bytes,pdf_bytes
             denied('42501', lambda: accept(pending))
         print('Catalog exchange retirement passed. Accepted and pending deliveries remained addressed by subject after sender expiry and simulated name reuse.')
     print('Catalog exchange passed. Three exact originals, one acceptance, an immutable review receipt, stale and unrelated account denials, and an optional My Files copy.')
+    sql('SET CONSTRAINTS ALL IMMEDIATE')
+    return {'sweep':result,'retry':retry,'protectedSnapshots':len(expected),
+            'addressedOriginals':3,'teamArchive':True,'revokedArchiveAccess':True} if sweep is not None else None
