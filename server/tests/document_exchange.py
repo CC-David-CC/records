@@ -10,13 +10,19 @@ from uuid import uuid4
 import psycopg
 
 
-def rehearse(database, project, csv_bytes, pdf_bytes, *, image=None):
+def rehearse(database, project, csv_bytes, pdf_bytes, *, image=None, registered=False):
     if not database.startswith('webos_qa_'):
         raise ValueError('Disposable rehearsal database required')
     with psycopg.connect(dbname=database) as db:
         sql=db.execute
-        subjects=[v[0] for v in sql("""SELECT h.subject FROM webos_files.home h JOIN webos_identity.account a USING(subject)
-            WHERE NOT a.disabled AND h.enabled AND h.state='ready' ORDER BY h.subject LIMIT 3""")]
+        if registered:
+            subjects = ['user:' + str(uuid4()) for _ in range(3)]
+            for subject in subjects:
+                sql('INSERT INTO webos_identity.account(subject,username,password_hash,created) VALUES(%s,%s,%s,1)',
+                    (subject, 'qarecords' + uuid4().hex[:12], 'unusable'))
+        else:
+            subjects=[v[0] for v in sql("""SELECT h.subject FROM webos_files.home h JOIN webos_identity.account a USING(subject)
+                WHERE NOT a.disabled AND h.enabled AND h.state='ready' ORDER BY h.subject LIMIT 3""")]
         sender, recipient, other=subjects
         epochs=sql('SELECT t.epoch::text,a.epoch::text FROM webos_files.tree_authority t CROSS JOIN webos_files.admission_authority a').fetchone()
         sessions={}
@@ -26,7 +32,8 @@ def rehearse(database, project, csv_bytes, pdf_bytes, *, image=None):
                 SELECT %s,%s,subject,generation,%s,%s,%s FROM webos_identity.account WHERE subject=%s""",
                 (secrets.token_urlsafe(32),sid,int(time.time())+600,x,y,s))
             sessions[s]=(sid,x,y)
-            sql("INSERT INTO webos_files.app_preview VALUES ('records',%s) ON CONFLICT DO NOTHING",(s,))
+            if not registered:
+                sql("INSERT INTO webos_files.app_preview VALUES ('records',%s) ON CONFLICT DO NOTHING",(s,))
         @contextmanager
         def actor(who):
             with db.transaction():
@@ -34,6 +41,8 @@ def rehearse(database, project, csv_bytes, pdf_bytes, *, image=None):
                 assert sql('SELECT rolsuper,rolbypassrls FROM pg_roles WHERE rolname=current_user').fetchone()==(False,False)
                 for k,v in zip(('subject','session','key_x','key_y','tree_epoch','admission_epoch'),(who,*sessions[who],*epochs)):
                     sql('SELECT set_config(%s,%s,true)',('webos_files.'+k,v))
+                if registered and sql('SELECT webos_files.open_home()').fetchone() == ('pending',):
+                    sql("SELECT webos_files.finish_tree_home(ARRAY['Documents'])")
                 yield
                 sql('RESET ROLE')
 
@@ -52,6 +61,10 @@ def rehearse(database, project, csv_bytes, pdf_bytes, *, image=None):
         def confirm(receipt,names,r): return sql('SELECT webos_records.acknowledge_documents(%s,%s,%s,%s)',
                 (*manifest(receipt),names,token(r))).fetchone()[0]
         def inbox(): return [o[0]['id'] for o in sql('SELECT * FROM webos_records.document_deliveries(NULL)')]
+        if registered:
+            with actor(sender):
+                denied('42501', inbox)
+            sql("INSERT INTO webos_files.released_app VALUES ('records')")
         if image is not None:
             rehearse_catalog(sql,actor,denied,inbox,subjects,project,csv_bytes,pdf_bytes,image)
             db.rollback()
@@ -235,7 +248,9 @@ def rehearse_catalog(sql,actor,denied,inbox,subjects,project,csv_bytes,pdf_bytes
             assert entry['name']==name and entry['sha256']==digest(body)
     with actor(sender):
         assert issue()==ack
-    assert sql('SELECT count(*) FROM webos_exchange.original WHERE digest=ANY(%s)',
-               ([digest(body) for _,_,body in originals],)).fetchone()==(6,)
+    assert sql('''SELECT count(*) FROM webos_exchange.original o
+                  JOIN webos_exchange.file_revision r ON r.revision=o.source
+                  WHERE (r.owner_subject,r.item)=(%s,%s) AND o.digest=ANY(%s)''',
+               (sender, origin, [digest(body) for _,_,body in originals])).fetchone()==(6,)
     assert sql('SELECT count(*) FROM webos_exchange.received_file WHERE offer=%s',(receipt['id'],)).fetchone()==(0,)
     print('Catalog exchange passed. Three exact originals, one acceptance, an immutable review receipt, stale and unrelated account denials, and an optional My Files copy.')
