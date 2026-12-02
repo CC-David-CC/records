@@ -10,9 +10,11 @@ from uuid import uuid4
 import psycopg
 
 
-def rehearse(database, project, csv_bytes, pdf_bytes, *, image=None, registered=False):
+def rehearse(database, project, csv_bytes, pdf_bytes, *, image=None, registered=False, retirement=False):
     if not database.startswith('webos_qa_'):
         raise ValueError('Disposable rehearsal database required')
+    if retirement and (not registered or database != 'webos_qa_retired_business01'):
+        raise ValueError('Use the isolated retirement restore with registered fixtures')
     with psycopg.connect(dbname=database) as db:
         sql=db.execute
         if registered:
@@ -35,13 +37,13 @@ def rehearse(database, project, csv_bytes, pdf_bytes, *, image=None, registered=
             if not registered:
                 sql("INSERT INTO webos_files.app_preview VALUES ('records',%s) ON CONFLICT DO NOTHING",(s,))
         @contextmanager
-        def actor(who):
+        def actor(who, ready=True):
             with db.transaction():
                 sql('SET LOCAL ROLE webos_live_files')
                 assert sql('SELECT rolsuper,rolbypassrls FROM pg_roles WHERE rolname=current_user').fetchone()==(False,False)
                 for k,v in zip(('subject','session','key_x','key_y','tree_epoch','admission_epoch'),(who,*sessions[who],*epochs)):
                     sql('SELECT set_config(%s,%s,true)',('webos_files.'+k,v))
-                if registered and sql('SELECT webos_files.open_home()').fetchone() == ('pending',):
+                if ready and registered and sql('SELECT webos_files.open_home()').fetchone() == ('pending',):
                     sql("SELECT webos_files.finish_tree_home(ARRAY['Documents'])")
                 yield
                 sql('RESET ROLE')
@@ -61,12 +63,28 @@ def rehearse(database, project, csv_bytes, pdf_bytes, *, image=None, registered=
         def confirm(receipt,names,r): return sql('SELECT webos_records.acknowledge_documents(%s,%s,%s,%s)',
                 (*manifest(receipt),names,token(r))).fetchone()[0]
         def inbox(): return [o[0]['id'] for o in sql('SELECT * FROM webos_records.document_deliveries(NULL)')]
+
+        def retire(subject):
+            charge = str(uuid4())
+            sql('SELECT webos_credit.finish_signup(%s)', (subject,))
+            sql("SELECT webos_ledger.reserve_charge(%s,%s,9801,'Synthetic prior service')", (charge, subject))
+            sql("SELECT webos_ledger.finish_charge(%s,%s,'posted')", (charge, subject))
+            due, = sql('UPDATE webos_credit.account_lifetime SET paid_through='
+                       'floor(extract(epoch FROM clock_timestamp()))-60 WHERE subject=%s RETURNING paid_through',
+                       (subject,)).fetchone()
+            with db.transaction():
+                sql('SET LOCAL ROLE webos_live_renewal')
+                assert sql('SELECT rolsuper,rolbypassrls FROM pg_roles WHERE rolname=current_user').fetchone()==(False,False)
+                assert sql('SELECT webos_credit.process_due(%s,%s)', (subject, due)).fetchone() == ('retiring',)
+                assert sql('SELECT webos_credit.process_due(%s,%s)', (subject, due)).fetchone() == ('skipped',)
+                sql('RESET ROLE')
+
         if registered:
             with actor(sender):
                 denied('42501', inbox)
             sql("INSERT INTO webos_files.released_app VALUES ('records')")
         if image is not None:
-            rehearse_catalog(sql,actor,denied,inbox,subjects,project,csv_bytes,pdf_bytes,image)
+            rehearse_catalog(sql,actor,denied,inbox,subjects,project,csv_bytes,pdf_bytes,image,retire if retirement else None)
             db.rollback()
             return
         stem='Exchange-'+uuid4().hex
@@ -138,11 +156,24 @@ def rehearse(database, project, csv_bytes, pdf_bytes, *, image=None, registered=
             (SELECT count(*) FROM webos_exchange.acceptance WHERE offer=%s),
             (SELECT count(*) FROM webos_exchange.acknowledgement WHERE offer=%s)""",(receipt['id'],)*4).fetchone()
         assert counts==(2,2,1,1)
+        if retirement:
+            retire(sender)
+            sql('DELETE FROM webos_files.location WHERE subject=%s AND id=ANY(%s)',
+                (sender,[entry[0] for entry in (base,note_rev,first,second)]))
+            with actor(sender, ready=False):
+                denied('42501', inbox)
+            with actor(recipient):
+                assert receive(receipt,[])==ack
+                assert confirm(receipt,book,accepted_book)==ack
+            with actor(other):
+                assert receipt['id'] not in inbox()
+                denied('42501',lambda:receive(receipt,[]))
+            print('Named exchange retirement passed. Addressed copies and acknowledgement survived removal of the sender’s Files locations.')
         db.rollback()
         print('Three non-owner sessions. Two immutable file copies, one acceptance and one acknowledged project edition. Wrong landlord, sender acceptance, modified manifest, occupied destination, stale source and stale acknowledgement refused.')
 
 
-def rehearse_catalog(sql,actor,denied,inbox,subjects,project,csv_bytes,pdf_bytes,image):
+def rehearse_catalog(sql,actor,denied,inbox,subjects,project,csv_bytes,pdf_bytes,image,retire=None):
     sender,recipient,other=subjects
     names=('WP-17.csv','WP-17.pdf','House04-leak.png')
     originals=tuple(zip(names,('text/csv','application/pdf','image/png'),(csv_bytes,pdf_bytes,image)))
@@ -208,6 +239,8 @@ def rehearse_catalog(sql,actor,denied,inbox,subjects,project,csv_bytes,pdf_bytes
         assert current[2]!=base[2] and issue()==receipt
         denied('WF409',lambda:issue(request=uuid4()))
         named=issue(edition=current[2],request=uuid4())
+        if retire is not None:
+            pending=issue(edition=current[2],request=uuid4())
         denied('WF409',lambda:save(origin,edited,base[2]))
     with actor(other):
         collision=save(uuid4(),project)
@@ -253,4 +286,27 @@ def rehearse_catalog(sql,actor,denied,inbox,subjects,project,csv_bytes,pdf_bytes
                   WHERE (r.owner_subject,r.item)=(%s,%s) AND o.digest=ANY(%s)''',
                (sender, origin, [digest(body) for _,_,body in originals])).fetchone()==(6,)
     assert sql('SELECT count(*) FROM webos_exchange.received_file WHERE offer=%s',(receipt['id'],)).fetchone()==(0,)
+    if retire is not None:
+        retire(sender)
+        sql('DELETE FROM webos_files.app_project WHERE (subject,id)=(%s,%s)', (sender,origin))
+        # Model issuance of the same login name to a new immutable subject.
+        sender_name, = sql('SELECT username FROM webos_identity.account WHERE subject=%s', (sender,)).fetchone()
+        sql('UPDATE webos_identity.account SET username=%s WHERE subject=%s',
+            ('retired'+uuid4().hex[:12], sender))
+        sql('UPDATE webos_identity.account SET username=%s WHERE subject=%s',
+            (sender_name, other))
+        with actor(sender, ready=False):
+            denied('42501', inbox)
+        with actor(recipient):
+            assert receipt['id'] in inbox() and pending['id'] in inbox()
+            assert acknowledge(receipt,saved[2]) == ack
+            for position,(name,_,body) in enumerate(originals,1):
+                assert read(receipt,position) == (name,digest(body),body)
+            assert accept(pending)['originRevision'] == current[2]
+            assert read(pending,1) == (names[0],digest(csv_bytes),csv_bytes)
+        with actor(other):
+            assert receipt['id'] not in inbox() and pending['id'] not in inbox()
+            denied('42501', lambda: read(receipt,1))
+            denied('42501', lambda: accept(pending))
+        print('Catalog exchange retirement passed. Accepted and pending deliveries remained addressed by subject after sender expiry and simulated name reuse.')
     print('Catalog exchange passed. Three exact originals, one acceptance, an immutable review receipt, stale and unrelated account denials, and an optional My Files copy.')
