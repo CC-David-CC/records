@@ -1,6 +1,6 @@
 # Records for WebOS
 
-Create connected tables, import CSV data, and link records across tables. Open **Office → Records** to work on a base. Attach documents directly to records and switch views to organize the same data.
+Create connected tables, import CSV data, and link records across tables. Open **Management → Records & Reporting → Records** to work on a base. Attach documents directly to records and switch views to organize the same data.
 
 Sign in and use **New**, **Open** and **Save** inside Records. Saves commit the schema, records, views and attachment references to PostgreSQL. **Download** exports an editable `.records` backup. **Import Records backup** opens that format, and **Open from My files** opens an existing workspace file. [Storage and recovery](WEBOS.md#signed-in-storage-and-recovery)
 

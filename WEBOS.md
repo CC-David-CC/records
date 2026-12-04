@@ -30,7 +30,7 @@ In Grid view, expand the saved row to add a comment. **Record actions** includes
 
 Use an enrolled account for the signed-in ksu.codes preview. The Anon step applies to the development desktop where the Records launcher is enabled for guests.
 
-1. Open **Office → Records**, import a CSV from My files as a new table, link one row to a second table, and attach a small file to the linked row.
+1. Open **Management → Records & Reporting → Records**, import a CSV from My files as a new table, link one row to a second table, and attach a small file to the linked row.
 2. Import a revised CSV from My files into that same table. Select **Update by matching keys**, choose the key fields, and review the preview. Check that a duplicate key disables Import. Use a corrected CSV to apply a change, then test Undo and Redo.
 3. Filter a view to one office, download its CSV, and check that the other office is absent and currency columns still have their own values. Save the `.records` project, close it, and reopen it from My files in a fresh sign-in. Check the view, linked record, and attachment.
 4. Repeat a small edit and save as Anon. Reopen the temporary project in the same guest session. Start a fresh guest session and verify the temporary and signed-in projects are absent.
