@@ -3,7 +3,7 @@
  * template, import) and a trash for deleted bases.
  */
 import { h } from '../lib/dom.js';
-import { icon, BASE_ICONS, REPO_URL } from '../lib/icons.js';
+import { icon, BASE_ICONS } from '../lib/icons.js';
 import { accentColor, BASE_COLORS } from '../lib/colors.js';
 import { timeAgo } from '../lib/format.js';
 import { openMenu } from './menu.js';
@@ -52,7 +52,6 @@ export class HomePage {
       (this.starredNav = h('div.home-nav-starred')),
       h('div.grow'),
       create,
-      h('a.repo-link', { href: REPO_URL, target: '_blank', rel: 'noopener', 'aria-label': 'Source code on GitHub (opens in a new tab)' }, icon('github', 14), h('span', 'Open source on GitHub')),
     );
     this.search = h('input.input.home-search', {
       type: 'search',
@@ -98,8 +97,6 @@ export class HomePage {
       { label: 'Start with a template', icon: 'template', onSelect: () => this.openTemplates() },
       { label: 'Import a spreadsheet', icon: 'fileUp', onSelect: () => this.importCsv() },
       { label: 'Restore a backup', icon: 'restore', onSelect: () => this.importBackup() },
-      { type: 'sep' },
-      { label: 'Open source on GitHub', icon: 'github', onSelect: () => window.open(REPO_URL, '_blank', 'noopener') },
     ]);
   }
 

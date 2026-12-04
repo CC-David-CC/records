@@ -1232,22 +1232,7 @@
   }
 }
 
-.repo-link {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-top: 6px;
-  padding: 6px 10px;
-  border-radius: var(--radius);
-  color: var(--text-3);
-  font-size: var(--fs-sm);
-  text-decoration: none;
-}
 
-.repo-link:hover {
-  color: var(--text);
-  background: var(--bg-hover);
-}
 
 .home-nav-starred {
   display: flex;

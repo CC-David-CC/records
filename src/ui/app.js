@@ -8,7 +8,7 @@
  *   #/<baseId>[/<tableId>[/<viewId>[/<recordId>]]]
  */
 import { h, modKey } from '../lib/dom.js';
-import { icon, REPO_URL } from '../lib/icons.js';
+import { icon } from '../lib/icons.js';
 import { accentColor } from '../lib/colors.js';
 import { openMenu } from './menu.js';
 import { openDialog } from './dialog.js';
@@ -198,7 +198,6 @@ export class App {
       { label: 'Appearance', icon: 'sun', submenu: () => [t('system', 'System', 'monitor'), t('light', 'Light', 'sun'), t('dark', 'Dark', 'moon')] },
       { label: 'Keyboard shortcuts', icon: 'keyboard', hint: '?', onSelect: () => this.showShortcuts() },
       { label: 'About this preview', icon: 'info', onSelect: () => this.showNotice(true) },
-      { label: 'Source code on GitHub', icon: 'github', hint: '\u2197', onSelect: () => window.open(REPO_URL, '_blank', 'noopener') },
     ];
     openMenu(anchor, items, { placement: 'bottom-end', label: 'Account' });
   }

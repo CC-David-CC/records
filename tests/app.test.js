@@ -28,9 +28,9 @@ describe('app shell', () => {
     expect(JSON.parse(localStorage.getItem('records:prefs')).noticeSeen).toBe(true);
   });
 
-  it('links to the source code', async () => {
+  it('keeps home navigation in the workspace', async () => {
     const { root } = await mountApp();
-    expect(root.querySelector('a.repo-link').href).toBe('https://github.com/HeyPuter/everything');
+    expect(root.querySelector('a[href*="github.com"], a.repo-link')).toBeNull();
   });
 
   it('creates, lists and trashes bases from home', async () => {
