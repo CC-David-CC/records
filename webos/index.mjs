@@ -1,4 +1,5 @@
 import {createAppProjectStore, mountBinaryStudio} from './binary-studio.mjs';
+import {installBusinessBooks} from './business-books.mjs';
 import manifest from './app.json' with {type:'json'};
 
 const projectStore = createAppProjectStore({resource:manifest.id,name:manifest.name,maxBytes:32*1024*1024});
@@ -23,5 +24,5 @@ export function mount(host) {
       if (!controller.signal.aborted && ![403,404].includes(error.status)) console.warn('Records account controls unavailable.',error.message);
     });
   }
-  return studio;
+  return installBusinessBooks(studio,host,'records');
 }
