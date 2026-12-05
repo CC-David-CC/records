@@ -16,6 +16,8 @@ export function mount(host) {
     studio.ready.then(async () => {
       const context = await host.storage.workspaceFileContext();
       if (!context.valid() || controller.signal.aborted) return;
+      const {installCommunityPrograms} = await import('./community-programs.mjs');
+      installCommunityPrograms(studio,context,controller.signal,host);
       const {installExchange} = await import('./native/document-exchange.mjs');
       const {installTeamProjects} = await import('./team-projects.mjs');
       await Promise.all([installExchange(studio,host,context,controller.signal),

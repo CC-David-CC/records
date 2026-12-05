@@ -1,0 +1,589 @@
+BEGIN;
+
+-- A program's capacity, a household's request, its decision, the reserved
+-- allocation, and the service receipt each have independent lifetimes.
+CREATE TABLE webos_records.aid_program (
+    id uuid PRIMARY KEY,
+    business uuid NOT NULL REFERENCES webos_business.workspace,
+    coordinator text NOT NULL REFERENCES webos_identity.subject,
+    kind text NOT NULL CHECK (kind IN ('care','supplies')),
+    title text NOT NULL,
+    service_day date NOT NULL,
+    capacity integer NOT NULL CHECK (capacity BETWEEN 1 AND 10000),
+    instructions text NOT NULL,
+    source_item uuid NOT NULL,
+    source bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+
+CREATE TABLE webos_records.aid_care_site (
+    program uuid PRIMARY KEY REFERENCES webos_records.aid_program,
+    center text NOT NULL,
+    room text NOT NULL
+);
+
+CREATE TABLE webos_records.aid_supplies (
+    program uuid PRIMARY KEY REFERENCES webos_records.aid_program,
+    product text NOT NULL,
+    location text NOT NULL
+);
+
+CREATE TABLE webos_records.aid_request (
+    id uuid PRIMARY KEY,
+    program uuid NOT NULL REFERENCES webos_records.aid_program,
+    household text NOT NULL REFERENCES webos_identity.subject,
+    participant text NOT NULL,
+    quantity integer NOT NULL CHECK (quantity BETWEEN 1 AND 10000),
+    note text NOT NULL,
+    requested_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+
+CREATE TABLE webos_records.aid_decision (
+    request uuid PRIMARY KEY REFERENCES webos_records.aid_request,
+    nonce uuid NOT NULL UNIQUE,
+    decided_by text NOT NULL REFERENCES webos_identity.subject,
+    approved integer NOT NULL CHECK (approved BETWEEN 0 AND 10000),
+    reason text NOT NULL,
+    decided_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+
+CREATE TABLE webos_records.aid_allocation (
+    request uuid PRIMARY KEY REFERENCES webos_records.aid_decision,
+    nonce uuid NOT NULL UNIQUE,
+    shift uuid NOT NULL REFERENCES webos_shifts.crew_assignment,
+    allocated_by text NOT NULL REFERENCES webos_identity.subject,
+    allocated_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+
+CREATE TABLE webos_records.aid_student (
+    request uuid PRIMARY KEY REFERENCES webos_records.aid_allocation,
+    student text NOT NULL
+);
+
+CREATE TABLE webos_records.aid_cancellation (
+    request uuid PRIMARY KEY REFERENCES webos_records.aid_allocation,
+    nonce uuid NOT NULL UNIQUE,
+    signed_by text NOT NULL REFERENCES webos_identity.subject,
+    reason text NOT NULL,
+    signed_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+
+CREATE TABLE webos_records.aid_service (
+    request uuid PRIMARY KEY REFERENCES webos_records.aid_allocation,
+    nonce uuid NOT NULL UNIQUE,
+    shift_report uuid NOT NULL REFERENCES webos_shifts.crew_decision(report),
+    native_receipt bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    native_key text NOT NULL,
+    note text NOT NULL,
+    signed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    UNIQUE(native_receipt,native_key)
+);
+
+CREATE INDEX aid_program_by_business ON webos_records.aid_program(business,service_day);
+CREATE INDEX aid_requests_by_program ON webos_records.aid_request(program,requested_at);
+CREATE INDEX aid_requests_by_household ON webos_records.aid_request(household,requested_at);
+CREATE INDEX aid_allocations_by_shift ON webos_records.aid_allocation(shift);
+
+ALTER TABLE webos_records.aid_program ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_records.aid_care_site ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_records.aid_supplies ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_records.aid_request ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_records.aid_decision ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_records.aid_allocation ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_records.aid_student ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_records.aid_cancellation ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_records.aid_service ENABLE ROW LEVEL SECURITY;
+
+CREATE FUNCTION webos_records.aid_manager(team uuid,who text)
+RETURNS boolean LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT webos_business.owns(team,who) OR webos_business.allowed(team,team,who,'manage')
+$$;
+
+CREATE FUNCTION webos_records.aid_resident(team uuid,who text)
+RETURNS boolean LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT EXISTS(SELECT FROM webos_business.affiliation a
+        WHERE (a.business,a.person)=(team,who) AND a.relationship IN ('resident','customer') AND a.until_at IS NULL)
+$$;
+
+CREATE FUNCTION webos_records.aid_coordinator(p webos_records.aid_program,who text)
+RETURNS boolean LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT coalesce(p.coordinator=who AND webos_records.aid_manager(p.business,who),false)
+$$;
+
+CREATE FUNCTION webos_records.aid_codec(kind text)
+RETURNS text LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
+    SELECT CASE kind WHEN 'care' THEN 'childcare/1-json-1' WHEN 'supplies' THEN 'inventory/1-json-1' END
+$$;
+
+CREATE FUNCTION webos_records.aid_ref(ref bigint)
+RETURNS text LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT f.item::text||'.'||f.ordinal FROM webos_exchange.file_revision f WHERE f.revision=ref
+$$;
+
+CREATE FUNCTION webos_records.aid_book(who text,item_id uuid,codec_name text)
+RETURNS webos_files.current_app_project LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE book webos_files.current_app_project;
+BEGIN
+    SELECT f.* INTO book FROM webos_files.current_app_project f WHERE (f.subject,f.id,f.codec)=(who,item_id,codec_name);
+    IF NOT FOUND THEN RAISE EXCEPTION 'The original program project is unavailable' USING ERRCODE='CP409'; END IF;
+    RETURN book;
+END $$;
+
+CREATE FUNCTION webos_records.aid_source_options(team uuid,program_kind text,item_id uuid,expected text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('read'); codec_name text:=webos_records.aid_codec(program_kind);
+    book webos_files.current_app_project; doc jsonb;
+BEGIN
+    IF NOT webos_records.aid_manager(team,who) OR codec_name IS NULL THEN
+        RAISE EXCEPTION 'Only a program coordinator can select the source' USING ERRCODE='CP403'; END IF;
+    PERFORM webos_files.require_app_project(codec_name,'read');
+    book:=webos_records.aid_book(who,item_id,codec_name);
+    IF expected IS DISTINCT FROM book.id::text||'.'||book.ordinal OR
+        EXISTS(SELECT FROM webos_teams.working_copy c WHERE (c.worker,c.item)=(who,book.id)) OR
+        EXISTS(SELECT FROM webos_teams.project t WHERE (t.owner_subject,t.item)=(who,book.id) AND t.business<>team) THEN
+        RAISE EXCEPTION 'Choose a current original source for this organization' USING ERRCODE='CP409'; END IF;
+    IF program_kind='care' THEN
+        doc:=webos_childcare.read_fields(who,item_id,book.ordinal);
+        RETURN jsonb_build_object('rooms',coalesce((SELECT jsonb_agg(jsonb_build_object(
+            'center',s.center,'room',r->>'id','name',r->>'name','site',coalesce(s.profile->>'name','Primary center'),
+            'capacity',(r->>'capacity')::integer) ORDER BY s.center,r->>'name')
+            FROM webos_childcare.centers(doc) s CROSS JOIN LATERAL jsonb_array_elements(s.book#>'{collections,rooms}') r
+            WHERE r->>'capacity' ~ '^[1-9][0-9]{0,4}$'),'[]'));
+    END IF;
+    doc:=webos_inventory.read_native(who,item_id,book.ordinal);
+    RETURN jsonb_build_object(
+        'products',coalesce((SELECT jsonb_agg(jsonb_build_object('id',p->>'id','name',p->>'name','unit',p->>'unit') ORDER BY p->>'name')
+            FROM jsonb_array_elements(doc#>'{backup,data,products}') p
+            WHERE p->'archived' IS DISTINCT FROM 'true' AND p->>'kit' IS DISTINCT FROM 'sell'),'[]'),
+        'locations',coalesce((SELECT jsonb_agg(jsonb_build_object('id',l->>'id','name',l->>'name') ORDER BY l->>'name')
+            FROM jsonb_array_elements(doc#>'{backup,data,locations}') l),'[]'));
+END $$;
+
+CREATE FUNCTION webos_records.aid_publish(target uuid,team uuid,program_kind text,caption text,on_day date,places integer,
+    guidance text,item_id uuid,expected text,primary_key text,secondary_key text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text; existing webos_records.aid_program; choices jsonb; origin bigint; codec_name text:=webos_records.aid_codec(program_kind);
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    who:=webos_files.actor_for('replace');
+    IF NOT webos_records.aid_manager(team,who) THEN
+        RAISE EXCEPTION 'Only a program coordinator can publish this program' USING ERRCODE='CP403'; END IF;
+    SELECT * INTO existing FROM webos_records.aid_program p WHERE p.id=target;
+    IF FOUND THEN
+        IF (existing.business,existing.coordinator,existing.kind,existing.title,existing.service_day,
+                existing.capacity,existing.instructions,existing.source_item,webos_records.aid_ref(existing.source))
+            IS DISTINCT FROM (team,who,program_kind,caption,on_day,places,guidance,item_id,expected) OR
+            NOT (EXISTS(SELECT FROM webos_records.aid_care_site c WHERE (c.program,c.center,c.room)=(target,primary_key,secondary_key))
+                 OR EXISTS(SELECT FROM webos_records.aid_supplies s WHERE (s.program,s.product,s.location)=(target,primary_key,secondary_key))) THEN
+            RAISE EXCEPTION 'The program was already filed with different details' USING ERRCODE='CP409'; END IF;
+        RETURN jsonb_build_object('id',target);
+    END IF;
+    IF target IS NULL OR places IS NULL OR places NOT BETWEEN 1 AND 10000 OR on_day IS NULL
+        OR on_day<(clock_timestamp() AT TIME ZONE 'UTC')::date-1 OR on_day>(clock_timestamp() AT TIME ZONE 'UTC')::date+730 THEN
+        RAISE EXCEPTION 'Choose the service date and a positive program capacity' USING ERRCODE='CP422'; END IF;
+    choices:=webos_records.aid_source_options(team,program_kind,item_id,expected);
+    IF program_kind='care' THEN
+        IF NOT EXISTS(SELECT FROM jsonb_array_elements(choices->'rooms') r WHERE (r->>'center',r->>'room')=(primary_key,secondary_key)
+            AND (r->>'capacity')::integer>=places) THEN
+            RAISE EXCEPTION 'Choose a Childcare room and stay within its saved capacity' USING ERRCODE='CP422'; END IF;
+        IF EXISTS(SELECT FROM webos_records.aid_program p JOIN webos_records.aid_care_site c ON c.program=p.id
+            WHERE (p.source_item,p.service_day,c.center,c.room)=(item_id,on_day,primary_key,secondary_key)) THEN
+            RAISE EXCEPTION 'That room already has a program on this service date' USING ERRCODE='CP409'; END IF;
+    ELSE
+        IF NOT EXISTS(SELECT FROM jsonb_array_elements(choices->'products') p WHERE p->>'id'=primary_key)
+            OR NOT EXISTS(SELECT FROM jsonb_array_elements(choices->'locations') l WHERE l->>'id'=secondary_key) THEN
+            RAISE EXCEPTION 'Choose a physical Inventory product and stock location' USING ERRCODE='CP422'; END IF;
+    END IF;
+    PERFORM webos_teams.bind_app_project(team,item_id,expected,codec_name);
+    origin:=webos_exchange.catalog_reference(codec_name,who,item_id,expected);
+    INSERT INTO webos_records.aid_program(id,business,coordinator,kind,title,service_day,capacity,instructions,source_item,source)
+        VALUES(target,team,who,program_kind,caption,on_day,places,guidance,item_id,origin);
+    IF program_kind='care' THEN
+        INSERT INTO webos_records.aid_care_site VALUES(target,primary_key,secondary_key);
+    ELSE
+        INSERT INTO webos_records.aid_supplies VALUES(target,primary_key,secondary_key);
+    END IF;
+    RETURN jsonb_build_object('id',target);
+END $$;
+
+CREATE FUNCTION webos_records.aid_request_service(target uuid,program_id uuid,participant_name text,wanted integer,details text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text; p webos_records.aid_program; request_row webos_records.aid_request;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    who:=webos_files.actor_for('replace');
+    SELECT * INTO p FROM webos_records.aid_program v WHERE v.id=program_id;
+    IF NOT webos_records.aid_resident(p.business,who) OR p.coordinator=who THEN
+        RAISE EXCEPTION 'This program is unavailable to your household' USING ERRCODE='CP403'; END IF;
+    SELECT * INTO request_row FROM webos_records.aid_request q WHERE q.id=target;
+    IF FOUND THEN
+        IF (request_row.program,request_row.household,request_row.participant,request_row.quantity,request_row.note)
+            IS DISTINCT FROM (program_id,who,participant_name,wanted,details) THEN
+            RAISE EXCEPTION 'The request was already filed with different details' USING ERRCODE='CP409'; END IF;
+        RETURN jsonb_build_object('id',target);
+    END IF;
+    IF target IS NULL OR wanted IS NULL OR wanted NOT BETWEEN 1 AND 10000 OR p.kind='care' AND wanted<>1 THEN
+        RAISE EXCEPTION 'Request one childcare place or a positive quantity of supplies' USING ERRCODE='CP422'; END IF;
+    IF p.service_day<(clock_timestamp() AT TIME ZONE 'UTC')::date-1 THEN
+        RAISE EXCEPTION 'This program date has passed' USING ERRCODE='CP409'; END IF;
+    INSERT INTO webos_records.aid_request(id,program,household,participant,quantity,note)
+        VALUES(target,program_id,who,participant_name,wanted,details);
+    RETURN jsonb_build_object('id',target);
+END $$;
+
+CREATE FUNCTION webos_records.aid_decide(request_id uuid,target uuid,allow_count integer,explanation text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text; p webos_records.aid_program; q webos_records.aid_request; decision_row webos_records.aid_decision;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    who:=webos_files.actor_for('replace');
+    SELECT * INTO q FROM webos_records.aid_request v WHERE v.id=request_id;
+    SELECT * INTO p FROM webos_records.aid_program v WHERE v.id=q.program;
+    IF NOT webos_records.aid_coordinator(p,who) THEN
+        RAISE EXCEPTION 'Only the program coordinator can decide this request' USING ERRCODE='CP403'; END IF;
+    SELECT * INTO decision_row FROM webos_records.aid_decision v WHERE v.request=q.id;
+    IF FOUND THEN
+        IF (decision_row.nonce,decision_row.decided_by,decision_row.approved,decision_row.reason)
+            IS DISTINCT FROM (target,who,allow_count,explanation) THEN
+            RAISE EXCEPTION 'This request already has a signed decision' USING ERRCODE='CP409'; END IF;
+        RETURN jsonb_build_object('id',q.id,'approved',allow_count);
+    END IF;
+    IF target IS NULL OR allow_count IS NULL OR allow_count NOT BETWEEN 0 AND least(q.quantity,p.capacity) THEN
+        RAISE EXCEPTION 'Decide an amount within the request and program capacity' USING ERRCODE='CP422'; END IF;
+    INSERT INTO webos_records.aid_decision(request,nonce,decided_by,approved,reason)
+        VALUES(q.id,target,who,allow_count,explanation);
+    RETURN jsonb_build_object('id',q.id,'approved',allow_count);
+END $$;
+
+CREATE VIEW webos_records.aid_usage AS
+    SELECT p.id AS program,p.capacity,
+        coalesce(sum(d.approved) FILTER (WHERE a.request IS NOT NULL AND c.request IS NULL),0)::integer AS allocated,
+        coalesce(sum(d.approved) FILTER (WHERE s.request IS NOT NULL),0)::integer AS supplied
+    FROM webos_records.aid_program p LEFT JOIN webos_records.aid_request q ON q.program=p.id
+    LEFT JOIN webos_records.aid_decision d ON d.request=q.id LEFT JOIN webos_records.aid_allocation a ON a.request=q.id
+    LEFT JOIN webos_records.aid_cancellation c ON c.request=q.id LEFT JOIN webos_records.aid_service s ON s.request=q.id
+    GROUP BY p.id;
+
+CREATE FUNCTION webos_records.aid_students(p webos_records.aid_program)
+RETURNS SETOF jsonb LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE book webos_files.current_app_project;
+BEGIN
+    book:=webos_records.aid_book(p.coordinator,p.source_item,'childcare/1-json-1');
+    RETURN QUERY SELECT jsonb_build_object('id',student.data->>'id','name',
+        btrim(concat_ws(' ',coalesce(nullif(student.data->>'preferredName',''),student.data->>'firstName'),student.data->>'lastName')))
+    FROM webos_childcare.centers(webos_childcare.read_fields(book.subject,book.id,book.ordinal)) site
+    JOIN webos_records.aid_care_site c ON c.program=p.id AND c.center=site.center
+    CROSS JOIN LATERAL jsonb_array_elements(site.book#>'{collections,students}') student(data)
+    WHERE student.data->>'roomId'=c.room AND student.data->>'status'='active'
+        AND NOT EXISTS (SELECT FROM webos_records.aid_student es JOIN webos_records.aid_request q ON q.id=es.request
+            LEFT JOIN webos_records.aid_cancellation x ON x.request=q.id
+            WHERE (q.program,es.student)=(p.id,student.data->>'id') AND x.request IS NULL)
+    ORDER BY student.data->>'lastName',student.data->>'firstName';
+END $$;
+
+CREATE FUNCTION webos_records.aid_provider_options(p webos_records.aid_program)
+RETURNS SETOF jsonb LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT jsonb_build_object('id',s.id,'person',webos_business.wallet_name(s.worker),
+        'site',s.site_name,'role',s.role,'start',s.start_time,'end',s.end_time)
+    FROM webos_shifts.current_crew s JOIN webos_identity.account account ON account.subject=s.worker AND NOT account.disabled
+    JOIN webos_teams.member member ON (member.business,member.subject,member.role)=(s.business,s.worker,'worker')
+    JOIN webos_teams.project_grant g ON (g.business,g.project,g.subject,g.command)=(s.business,s.project,s.worker,'shifts.report-attendance')
+    WHERE (s.business,s.subject,s.day)=(p.business,p.coordinator,p.service_day::text) AND s.worker<>p.coordinator
+        AND webos_files.app_available_to(CASE p.kind WHEN 'care' THEN 'childcare' ELSE 'inventory' END,s.worker)
+    ORDER BY s.start_time,s.site_name,s.id
+$$;
+
+CREATE FUNCTION webos_records.aid_allocation_options(request_id uuid)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('read'); p webos_records.aid_program;
+BEGIN
+    SELECT v.* INTO p FROM webos_records.aid_program v JOIN webos_records.aid_request r ON r.program=v.id WHERE r.id=request_id;
+    IF NOT webos_records.aid_coordinator(p,who) THEN
+        RAISE EXCEPTION 'Only the program coordinator can allocate this service' USING ERRCODE='CP403'; END IF;
+    RETURN jsonb_build_object('providers',coalesce((SELECT jsonb_agg(v) FROM webos_records.aid_provider_options(p) v),'[]'),
+        'students',CASE WHEN p.kind='care' THEN coalesce((SELECT jsonb_agg(v) FROM webos_records.aid_students(p) v),'[]') END);
+END $$;
+
+CREATE FUNCTION webos_records.aid_stock_level(p webos_records.aid_program) RETURNS numeric
+LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE book webos_files.current_app_project; cfg webos_records.aid_supplies; doc jsonb; quantity numeric;
+BEGIN
+    book:=webos_records.aid_book(p.coordinator,p.source_item,'inventory/1-json-1');
+    SELECT * INTO STRICT cfg FROM webos_records.aid_supplies s WHERE s.program=p.id;
+    doc:=webos_inventory.read_native(book.subject,book.id,book.ordinal);
+    SELECT coalesce((product->'stock'->>cfg.location)::numeric,0) INTO quantity
+    FROM jsonb_array_elements(doc#>'{backup,data,products}') product
+    WHERE product->>'id'=cfg.product AND product->'archived' IS DISTINCT FROM 'true' AND product->>'kit' IS DISTINCT FROM 'sell'
+        AND EXISTS(SELECT FROM jsonb_array_elements(doc#>'{backup,data,locations}') loc WHERE loc->>'id'=cfg.location);
+    IF NOT FOUND THEN RAISE EXCEPTION 'The program stock or location is unavailable' USING ERRCODE='CP409'; END IF;
+    RETURN quantity;
+END $$;
+
+CREATE FUNCTION webos_records.aid_allocate(request_id uuid,target uuid,provider_shift uuid,student_id text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text; p webos_records.aid_program; q webos_records.aid_request; a webos_records.aid_allocation;
+    approved_quantity integer; cfg webos_records.aid_supplies; reserved numeric;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    who:=webos_files.actor_for('replace');
+    SELECT * INTO q FROM webos_records.aid_request v WHERE v.id=request_id;
+    SELECT * INTO p FROM webos_records.aid_program v WHERE v.id=q.program;
+    IF NOT webos_records.aid_coordinator(p,who) THEN
+        RAISE EXCEPTION 'Only the program coordinator can allocate this request' USING ERRCODE='CP403'; END IF;
+    SELECT * INTO a FROM webos_records.aid_allocation v WHERE v.request=q.id;
+    IF FOUND THEN
+        IF (a.nonce,a.allocated_by,a.shift,(SELECT s.student FROM webos_records.aid_student s WHERE s.request=q.id))
+            IS DISTINCT FROM (target,who,provider_shift,student_id) THEN
+            RAISE EXCEPTION 'This request already has an allocation' USING ERRCODE='CP409'; END IF;
+        RETURN jsonb_build_object('id',q.id,'assignment',a.shift);
+    END IF;
+    SELECT d.approved INTO approved_quantity FROM webos_records.aid_decision d WHERE d.request=q.id;
+    IF target IS NULL OR coalesce(approved_quantity,0)<=0 THEN
+        RAISE EXCEPTION 'Approve the request before allocating this service' USING ERRCODE='CP409'; END IF;
+    IF NOT webos_records.aid_resident(p.business,q.household) THEN
+        RAISE EXCEPTION 'The household affiliation is no longer active' USING ERRCODE='CP409'; END IF;
+    IF NOT EXISTS(SELECT FROM webos_records.aid_provider_options(p) v WHERE v->>'id'=provider_shift::text) THEN
+        RAISE EXCEPTION 'Choose an active provider shift for this service day' USING ERRCODE='CP422'; END IF;
+    IF EXISTS(SELECT FROM webos_records.aid_usage u WHERE u.program=p.id AND u.allocated+approved_quantity>u.capacity) THEN
+        RAISE EXCEPTION 'The program does not have enough unallocated capacity' USING ERRCODE='CP409'; END IF;
+    IF p.kind='care' THEN
+        IF NOT EXISTS(SELECT FROM webos_records.aid_students(p) v WHERE v->>'id'=student_id) THEN
+            RAISE EXCEPTION 'Choose a child on the current room register without an existing allocation' USING ERRCODE='CP422'; END IF;
+    ELSE
+        IF student_id IS NOT NULL THEN
+            RAISE EXCEPTION 'A supplies allocation requires a provider shift' USING ERRCODE='CP422'; END IF;
+        SELECT * INTO STRICT cfg FROM webos_records.aid_supplies s WHERE s.program=p.id;
+        SELECT coalesce(sum(d.approved),0) INTO reserved
+        FROM webos_records.aid_program v JOIN webos_records.aid_supplies s ON s.program=v.id
+        JOIN webos_records.aid_request r ON r.program=v.id JOIN webos_records.aid_decision d ON d.request=r.id
+        JOIN webos_records.aid_allocation active ON active.request=r.id
+        LEFT JOIN webos_records.aid_service served ON served.request=r.id LEFT JOIN webos_records.aid_cancellation canceled ON canceled.request=r.id
+        WHERE (v.coordinator,v.source_item,s.product,s.location)=(p.coordinator,p.source_item,cfg.product,cfg.location)
+            AND served.request IS NULL AND canceled.request IS NULL;
+        IF reserved+approved_quantity>webos_records.aid_stock_level(p) THEN
+            RAISE EXCEPTION 'Available stock is already allocated or too low for this request' USING ERRCODE='CP409'; END IF;
+    END IF;
+    INSERT INTO webos_records.aid_allocation(request,nonce,shift,allocated_by) VALUES(q.id,target,provider_shift,who);
+    IF p.kind='care' THEN
+        INSERT INTO webos_records.aid_student VALUES(q.id,student_id);
+    END IF;
+    RETURN jsonb_build_object('id',q.id,'assignment',provider_shift);
+END $$;
+
+CREATE FUNCTION webos_records.aid_cancel(request_id uuid,target uuid,explanation text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text; p webos_records.aid_program; canceled webos_records.aid_cancellation;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    who:=webos_files.actor_for('replace');
+    SELECT v.* INTO p FROM webos_records.aid_program v JOIN webos_records.aid_request r ON r.program=v.id WHERE r.id=request_id;
+    IF NOT webos_records.aid_coordinator(p,who) THEN
+        RAISE EXCEPTION 'Only the coordinator can cancel an allocation' USING ERRCODE='CP403'; END IF;
+    SELECT * INTO canceled FROM webos_records.aid_cancellation c WHERE c.request=request_id;
+    IF FOUND THEN
+        IF (canceled.nonce,canceled.signed_by,canceled.reason) IS DISTINCT FROM (target,who,explanation) THEN
+            RAISE EXCEPTION 'This allocation already has a signed cancellation' USING ERRCODE='CP409'; END IF;
+        RETURN jsonb_build_object('id',request_id);
+    END IF;
+    IF target IS NULL OR NOT EXISTS(SELECT FROM webos_records.aid_allocation a WHERE a.request=request_id)
+        OR EXISTS(SELECT FROM webos_records.aid_service s WHERE s.request=request_id) THEN
+        RAISE EXCEPTION 'Only an allocation awaiting service can be canceled' USING ERRCODE='CP409'; END IF;
+    INSERT INTO webos_records.aid_cancellation(request,nonce,signed_by,reason) VALUES(request_id,target,who,explanation);
+    RETURN jsonb_build_object('id',request_id);
+END $$;
+
+CREATE FUNCTION webos_records.aid_pickup(p webos_records.aid_program,a webos_records.aid_allocation,who text)
+RETURNS TABLE(receipt bigint,event_id text) LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT decision.revision,decision.decision
+    FROM webos_records.aid_care_site c JOIN webos_records.aid_student s ON s.request=a.request
+    JOIN webos_childcare.pickup_decision decision ON (decision.subject,decision.item,decision.center,decision.day,decision.student)=
+        (p.coordinator,p.source_item,c.center,p.service_day,s.student)
+    JOIN webos_files.revision f ON (f.subject,f.id,f.ordinal)=(decision.subject,decision.item,decision.revision)
+    WHERE c.program=p.id AND decision.source='recorded' AND f.actor=who AND f.accepted_at>=a.allocated_at
+    ORDER BY f.accepted_at DESC,decision.decision DESC LIMIT 1
+$$;
+
+CREATE FUNCTION webos_records.aid_issue_stock(p webos_records.aid_program,request_id uuid,quantity integer,who text)
+RETURNS bigint LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE book webos_files.current_app_project; spec webos_files.project_codec; cfg webos_records.aid_supplies; doc jsonb;
+    product record; shelf jsonb; changed jsonb; activity jsonb; zone text; stamp timestamptz:=clock_timestamp();
+    milliseconds bigint; next_ordinal bigint; outgoing bytea;
+BEGIN
+    SELECT * INTO STRICT cfg FROM webos_records.aid_supplies s WHERE s.program=p.id;
+    book:=webos_records.aid_book(p.coordinator,p.source_item,'inventory/1-json-1');
+    IF NOT webos_files.app_available_to('inventory',who) OR NOT webos_files.app_available_to('inventory',p.coordinator)
+        OR NOT EXISTS(SELECT FROM webos_teams.project t WHERE (t.business,t.owner_subject,t.item,t.kind)=(p.business,p.coordinator,p.source_item,'inventory')) THEN
+        RAISE EXCEPTION 'The original program stockroom is unavailable' USING ERRCODE='CP409'; END IF;
+    doc:=webos_inventory.read_native(book.subject,book.id,book.ordinal);
+    SELECT l INTO shelf FROM jsonb_array_elements(doc#>'{backup,data,locations}') l WHERE l->>'id'=cfg.location;
+    SELECT x.value,x.n INTO product FROM jsonb_array_elements(doc#>'{backup,data,products}') WITH ORDINALITY x(value,n)
+        WHERE x.value->>'id'=cfg.product AND x.value->'archived' IS DISTINCT FROM 'true' AND x.value->>'kit' IS DISTINCT FROM 'sell';
+    IF shelf IS NULL OR NOT FOUND THEN
+        RAISE EXCEPTION 'The program stock or location is unavailable' USING ERRCODE='CP409'; END IF;
+    IF coalesce((product.value->'stock'->>cfg.location)::numeric,0)<quantity THEN
+        RAISE EXCEPTION 'The stockroom cannot issue the reserved quantity' USING ERRCODE='CP409'; END IF;
+    zone:=coalesce(nullif(shelf->>'timeZone',''),'UTC');
+    milliseconds:=floor(extract(epoch FROM stamp)*1000)::bigint;
+    changed:=webos_inventory.apply_movement(product.value,cfg.location,-quantity::numeric,milliseconds);
+    activity:=jsonb_build_object('id','community-'||request_id,'at',milliseconds,'kind','remove','productId',changed->'id',
+        'name',changed->'name','unit',changed->'unit','delta',-quantity,'quantity',changed->'quantity',
+        'locationId',cfg.location,'locationName',shelf->'name','reason','other','note','Community program '||request_id,
+        'timeZone',zone,'localDate',(stamp AT TIME ZONE zone)::date);
+    doc:=jsonb_set(doc,ARRAY['backup','data','products',(product.n-1)::text],changed);
+    doc:=jsonb_set(doc,'{backup,data,activity}',jsonb_build_array(activity)||(doc#>'{backup,data,activity}'));
+    SELECT * INTO STRICT spec FROM webos_files.project_codec WHERE codec=book.codec;
+    next_ordinal:=book.ordinal+1;
+    outgoing:=webos_files.write_generated(spec,book.subject,book.id,next_ordinal,doc);
+    IF octet_length(outgoing)>33554432 THEN
+        RAISE EXCEPTION 'The accepted stockroom would exceed 32 MiB' USING ERRCODE='CP409'; END IF;
+    PERFORM webos_files.check_quota(book.subject,octet_length(outgoing)-book.size,0);
+    INSERT INTO webos_files.revision(subject,id,ordinal,digest,actor,accepted_at,codec,export_size)
+        VALUES(book.subject,book.id,next_ordinal,encode(sha256(outgoing),'hex'),who,stamp,book.codec,octet_length(outgoing));
+    RETURN webos_exchange.reference(book.subject,book.id,next_ordinal);
+END $$;
+
+CREATE FUNCTION webos_records.aid_confirm(request_id uuid,target uuid,service_kind text,findings text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text; p webos_records.aid_program; a webos_records.aid_allocation; q webos_records.aid_request; provider text;
+    previous webos_records.aid_service; approved_shift record; receipt bigint; event_key text; pickup record;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    who:=webos_teams.actor('replace');
+    SELECT * INTO a FROM webos_records.aid_allocation v WHERE v.request=request_id;
+    SELECT s.worker INTO provider FROM webos_shifts.crew_assignment s WHERE s.id=a.shift;
+    SELECT * INTO q FROM webos_records.aid_request v WHERE v.id=request_id;
+    SELECT * INTO p FROM webos_records.aid_program v WHERE v.id=q.program;
+    IF a.request IS NULL OR provider IS DISTINCT FROM who OR p.kind IS DISTINCT FROM service_kind THEN
+        RAISE EXCEPTION 'Only the assigned provider can sign this service' USING ERRCODE='CP403'; END IF;
+    SELECT * INTO previous FROM webos_records.aid_service v WHERE v.request=a.request;
+    IF FOUND THEN
+        IF (previous.nonce,previous.note) IS DISTINCT FROM (target,findings) THEN
+            RAISE EXCEPTION 'This service already has a signed receipt' USING ERRCODE='CP409'; END IF;
+        RETURN jsonb_build_object('id',a.request,'revision',webos_records.aid_ref(previous.native_receipt));
+    END IF;
+    IF target IS NULL OR EXISTS(SELECT FROM webos_records.aid_cancellation c WHERE c.request=a.request) THEN
+        RAISE EXCEPTION 'This allocation is no longer available' USING ERRCODE='CP409'; END IF;
+    PERFORM webos_shifts.worker_shift(p.business,a.shift,'replace');
+    SELECT r.id,r.clock_in,r.clock_out INTO approved_shift FROM webos_shifts.crew_report r
+    JOIN webos_shifts.crew_decision d ON d.report=r.id
+    WHERE r.assignment=a.shift AND r.status IN ('present','late') AND d.outcome='approved'
+    ORDER BY r.sequence DESC LIMIT 1;
+    IF NOT FOUND THEN RAISE EXCEPTION 'The program shift needs approved attendance' USING ERRCODE='CP409'; END IF;
+    IF p.kind='care' THEN
+        IF NOT webos_files.app_available_to('childcare',who) THEN
+            RAISE EXCEPTION 'The assigned Childcare service is unavailable' USING ERRCODE='CP403'; END IF;
+        SELECT x.* INTO pickup FROM webos_records.aid_pickup(p,a,who) x;
+        IF NOT FOUND THEN RAISE EXCEPTION 'Save the child’s completed pickup in the original Childcare register first' USING ERRCODE='CP409'; END IF;
+        receipt:=webos_exchange.reference(p.coordinator,p.source_item,pickup.receipt);
+        event_key:=pickup.event_id;
+    ELSE
+        SELECT webos_records.aid_issue_stock(p,a.request,d.approved,who) INTO receipt
+            FROM webos_records.aid_decision d WHERE d.request=a.request;
+        event_key:='community-'||a.request;
+    END IF;
+    INSERT INTO webos_records.aid_service(request,nonce,shift_report,native_receipt,native_key,note)
+        VALUES(a.request,target,approved_shift.id,receipt,event_key,findings);
+    RETURN jsonb_build_object('id',a.request,'revision',webos_records.aid_ref(receipt));
+END $$;
+
+CREATE FUNCTION webos_records.aid_source_label(p webos_records.aid_program) RETURNS jsonb
+LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE origin webos_exchange.file_revision; doc jsonb;
+BEGIN
+    SELECT * INTO STRICT origin FROM webos_exchange.file_revision f WHERE f.revision=p.source;
+    IF p.kind='care' THEN
+        doc:=webos_childcare.read_fields(origin.owner_subject,origin.item,origin.ordinal);
+        RETURN jsonb_build_object('location',coalesce(site.profile->>'name','Primary center'),'item',room.data->>'name','unit','place')
+        FROM webos_childcare.centers(doc) site JOIN webos_records.aid_care_site c ON c.program=p.id AND c.center=site.center
+        CROSS JOIN LATERAL jsonb_array_elements(site.book#>'{collections,rooms}') room(data) WHERE room.data->>'id'=c.room;
+    END IF;
+    doc:=webos_inventory.read_native(origin.owner_subject,origin.item,origin.ordinal);
+    RETURN jsonb_build_object('location',shelf.data->>'name','item',product.data->>'name','unit',product.data->>'unit')
+    FROM webos_records.aid_supplies s CROSS JOIN LATERAL jsonb_array_elements(doc#>'{backup,data,locations}') shelf(data)
+    CROSS JOIN LATERAL jsonb_array_elements(doc#>'{backup,data,products}') product(data)
+    WHERE s.program=p.id AND (s.location,s.product)=(shelf.data->>'id',product.data->>'id');
+END $$;
+
+CREATE FUNCTION webos_records.aid_list() RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('read');
+BEGIN
+    RETURN jsonb_build_object(
+        'organizations',coalesce((SELECT jsonb_agg(jsonb_build_object('id',b.id,'name',b.name) ORDER BY b.name)
+            FROM webos_business.workspace w JOIN webos_teams.business b ON b.id=w.business WHERE webos_records.aid_manager(b.id,who)),'[]'),
+        'programs',coalesce((SELECT jsonb_agg(jsonb_build_object('id',p.id,'title',p.title,'kind',p.kind,
+            'day',p.service_day,'organization',b.name) ORDER BY p.service_day DESC,p.title,p.id)
+            FROM webos_records.aid_program p JOIN webos_teams.business b ON b.id=p.business WHERE webos_records.aid_coordinator(p,who)
+                OR webos_records.aid_resident(p.business,who)
+                OR EXISTS(SELECT FROM webos_records.aid_request r WHERE (r.program,r.household)=(p.id,who))),'[]'));
+END $$;
+
+CREATE FUNCTION webos_records.aid_open(program_id uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('read'); p webos_records.aid_program; manage boolean; eligible boolean;
+BEGIN
+    SELECT * INTO p FROM webos_records.aid_program v WHERE v.id=program_id;
+    manage:=webos_records.aid_coordinator(p,who);
+    eligible:=webos_records.aid_resident(p.business,who);
+    IF NOT manage AND NOT eligible AND NOT EXISTS(SELECT FROM webos_records.aid_request r WHERE (r.program,r.household)=(p.id,who)) THEN
+        RAISE EXCEPTION 'This program is unavailable to your account' USING ERRCODE='CP403'; END IF;
+    RETURN jsonb_build_object('id',p.id,'title',p.title,'kind',p.kind,'day',p.service_day,'instructions',p.instructions,
+        'manager',manage,'eligible',eligible AND NOT manage AND p.service_day>=(clock_timestamp() AT TIME ZONE 'UTC')::date-1,
+        'source',webos_records.aid_source_label(p),'sourceRevision',CASE WHEN manage THEN webos_records.aid_ref(p.source) END,
+        'capacity',CASE WHEN manage THEN u.capacity END,'allocated',CASE WHEN manage THEN u.allocated END,
+        'supplied',CASE WHEN manage THEN u.supplied END,'remaining',CASE WHEN manage THEN u.capacity-u.allocated END,
+        'cases',coalesce((SELECT jsonb_agg(jsonb_build_object('id',q.id,'participant',q.participant,'wanted',q.quantity,'requestNote',q.note,
+            'household',CASE WHEN manage THEN webos_business.wallet_name(q.household) END,'requested',q.requested_at,
+            'approved',d.approved,'decision',d.reason,'decided',d.decided_at,'allocated',a.request IS NOT NULL,
+            'provider',webos_business.wallet_name(crew.worker),'canceled',c.reason,'delivered',f.signed_at,
+            'findings',f.note,'revision',CASE WHEN manage THEN webos_records.aid_ref(f.native_receipt) END,
+            'shiftRevision',CASE WHEN manage THEN webos_records.aid_ref(shift.revision) END) ORDER BY q.requested_at,q.id)
+            FROM webos_records.aid_request q LEFT JOIN webos_records.aid_decision d ON d.request=q.id
+            LEFT JOIN webos_records.aid_allocation a ON a.request=q.id LEFT JOIN webos_records.aid_cancellation c ON c.request=q.id
+            LEFT JOIN webos_records.aid_service f ON f.request=q.id LEFT JOIN webos_shifts.crew_decision shift ON shift.report=f.shift_report
+            LEFT JOIN webos_shifts.crew_assignment crew ON crew.id=a.shift
+            WHERE q.program=p.id AND (manage OR q.household=who)),'[]'))
+    FROM webos_records.aid_usage u WHERE u.program=p.id;
+END $$;
+
+CREATE FUNCTION webos_records.aid_tasks(service_kind text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_teams.actor('read');
+BEGIN
+    RETURN coalesce((SELECT jsonb_agg(jsonb_build_object('id',q.id,'title',p.title,'day',p.service_day,'kind',p.kind,
+        'quantity',d.approved,'instructions',p.instructions,'source',webos_records.aid_source_label(p),
+        'participant',q.participant,'signed',f.signed_at,'findings',f.note,'revision',webos_records.aid_ref(f.native_receipt),
+        'shiftApproved',EXISTS(SELECT FROM webos_shifts.crew_report r JOIN webos_shifts.crew_decision sd ON sd.report=r.id
+            WHERE r.assignment=a.shift AND r.status IN ('present','late') AND sd.outcome='approved'),
+        'pickupSaved',CASE WHEN p.kind='care' AND f.request IS NULL THEN EXISTS(SELECT FROM webos_records.aid_pickup(p,a,who)) END)
+        ORDER BY p.service_day DESC,p.title,q.id)
+    FROM webos_records.aid_program p JOIN webos_records.aid_request q ON q.program=p.id
+    JOIN webos_records.aid_decision d ON d.request=q.id JOIN webos_records.aid_allocation a ON a.request=q.id
+    JOIN webos_shifts.crew_assignment s ON s.id=a.shift AND s.worker=who
+    LEFT JOIN webos_shifts.current_crew current_shift ON current_shift.id=a.shift
+    LEFT JOIN webos_records.aid_cancellation c ON c.request=q.id LEFT JOIN webos_records.aid_service f ON f.request=q.id
+    WHERE p.kind=service_kind AND c.request IS NULL AND (f.request IS NOT NULL OR current_shift.id IS NOT NULL AND EXISTS(
+        SELECT FROM webos_teams.project_grant g
+        WHERE (g.business,g.project,g.subject,g.command)=(p.business,current_shift.project,who,'shifts.report-attendance')))),'[]');
+END $$;
+
+REVOKE ALL ON FUNCTION webos_records.aid_manager(uuid,text),webos_records.aid_resident(uuid,text),
+    webos_records.aid_coordinator(webos_records.aid_program,text),webos_records.aid_codec(text),webos_records.aid_ref(bigint),
+    webos_records.aid_book(text,uuid,text),webos_records.aid_source_options(uuid,text,uuid,text),
+    webos_records.aid_publish(uuid,uuid,text,text,date,integer,text,uuid,text,text,text),
+    webos_records.aid_request_service(uuid,uuid,text,integer,text),webos_records.aid_decide(uuid,uuid,integer,text),
+    webos_records.aid_students(webos_records.aid_program),webos_records.aid_provider_options(webos_records.aid_program),
+    webos_records.aid_allocation_options(uuid),webos_records.aid_stock_level(webos_records.aid_program),
+    webos_records.aid_allocate(uuid,uuid,uuid,text),webos_records.aid_cancel(uuid,uuid,text),
+    webos_records.aid_pickup(webos_records.aid_program,webos_records.aid_allocation,text),
+    webos_records.aid_issue_stock(webos_records.aid_program,uuid,integer,text),webos_records.aid_confirm(uuid,uuid,text,text),
+    webos_records.aid_source_label(webos_records.aid_program),webos_records.aid_list(),webos_records.aid_open(uuid),
+    webos_records.aid_tasks(text) FROM PUBLIC;
+
+GRANT EXECUTE ON FUNCTION webos_records.aid_source_options(uuid,text,uuid,text),
+    webos_records.aid_publish(uuid,uuid,text,text,date,integer,text,uuid,text,text,text),
+    webos_records.aid_request_service(uuid,uuid,text,integer,text),webos_records.aid_decide(uuid,uuid,integer,text),
+    webos_records.aid_allocation_options(uuid),webos_records.aid_allocate(uuid,uuid,uuid,text),webos_records.aid_cancel(uuid,uuid,text),
+    webos_records.aid_confirm(uuid,uuid,text,text),webos_records.aid_list(),webos_records.aid_open(uuid),webos_records.aid_tasks(text) TO :"files_role";
+
+COMMIT;

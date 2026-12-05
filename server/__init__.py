@@ -2,10 +2,14 @@
 import base64
 import json
 import re
+from datetime import date
 from uuid import UUID
 
+from aiohttp import web
+import psycopg
+
 from webos_storage.team_projects import TEAM_CATALOG_FIELDS, TEAM_FIELDS, dispatch_project
-from webos_storage.policy import Denied, exact, parts
+from webos_storage.policy import Denied, exact, integer, parts
 
 MAX_PROJECT_BYTES = 32 * 1024 * 1024
 PROJECT_FIELDS = {
@@ -24,6 +28,18 @@ EXCHANGE_FIELDS = {
     'read-project-original': ('offer','manifestSHA256','position'),
     'acknowledge-project-documents': ('offer','manifestSHA256','project','revision'),
 }
+PROGRAM_FIELDS = {
+    'aid-list': (), 'aid-open': ('program',), 'aid-tasks': ('kind',),
+    'aid-source-options': ('business','kind','project','revision'),
+    'aid-publish': ('target','business','kind','title','day','capacity','instructions','project','revision','first','second'),
+    'aid-request-service': ('target','program','participant','quantity','details'),
+    'aid-decide': ('request','target','approved','reason'), 'aid-allocation-options': ('request',),
+    'aid-allocate': ('request','target','shift','student'), 'aid-cancel': ('request','target','reason'),
+    'aid-confirm': ('request','target','kind','findings'),
+}
+PROGRAM_READS = ('aid-list','aid-open','aid-tasks','aid-source-options','aid-allocation-options')
+PROGRAM_TEXT = {'title':160,'instructions':1000,'participant':120,'details':500,'reason':500,'findings':500}
+PROGRAM_ERRORS = {'CP403':web.HTTPForbidden,'CP409':web.HTTPConflict,'CP422':web.HTTPUnprocessableEntity}
 
 
 def read_native_project(db, names, item, ordinal):
@@ -61,6 +77,55 @@ def accepted_project(request, field='revision'):
 def project_receipt(row):
     item,title,edition,digest,size = row[:5]
     return {'id':str(item),'title':title,'acceptedRevision':edition,'sha256':digest,'bytes':size}
+
+
+def program_value(request, field):
+    value = request[field]
+    if field in ('target','business','program','project','request','shift'):
+        try:
+            return UUID(identifier(value))
+        except ValueError:
+            raise Denied('Choose a program record') from None
+    if field == 'revision':
+        return accepted_project(request)[1]
+    if field == 'kind' and value in ('care','supplies'):
+        return value
+    if field == 'day' and isinstance(value,str) and re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}',value):
+        try:
+            return date.fromisoformat(value)
+        except ValueError:
+            raise Denied('Choose a valid service date') from None
+    if field in ('capacity','quantity','approved'):
+        return integer(value,0 if field == 'approved' else 1,10_000)
+    if field == 'student' and value is None:
+        return None
+    if field in ('first','second','student') and isinstance(value,str) and (
+            re.fullmatch(r'[A-Za-z0-9_-]{1,128}',value) or field == 'first' and value == '@primary'):
+        return value
+    if field in PROGRAM_TEXT and isinstance(value,str) and len(value) <= PROGRAM_TEXT[field] and '\x00' not in value:
+        cleaned = value.strip()
+        if cleaned or field == 'details':
+            return cleaned
+    raise Denied('Check the community program form')
+
+
+def program_request(store, principal, request):
+    operation = request['operation']
+    fields = PROGRAM_FIELDS[operation]
+    exact(request, ('resource','operation',*fields))
+    args = tuple(program_value(request,field) for field in fields)
+    command = operation.replace('-', '_')
+    placeholders = ','.join('%s' for _ in fields)
+    transaction = store.tree if operation in PROGRAM_READS else store.mutation
+    try:
+        with transaction(principal) as db:
+            result, = db.execute(f'SELECT webos_records.{command}({placeholders})',args).fetchone()
+    except psycopg.Error as error:
+        response = PROGRAM_ERRORS.get(error.sqlstate)
+        if response is None:
+            raise
+        raise response(text=error.diag.message_primary) from error
+    return result
 
 
 def project_request(store,principal,request):
@@ -101,6 +166,8 @@ def dispatch(store, principal, request):
         return dispatch_project(store,principal,request,app='records',catalog_projects=True)
     if operation in PROJECT_FIELDS:
         return project_request(store,principal,request)
+    if operation in PROGRAM_FIELDS:
+        return program_request(store,principal,request)
     if operation not in EXCHANGE_FIELDS:
         raise Denied('Unknown Records command')
     exact(request, ('operation','resource',*EXCHANGE_FIELDS[operation]))
