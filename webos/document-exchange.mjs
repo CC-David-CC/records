@@ -231,7 +231,8 @@ export async function installExchange(studio, host, context, signal) {
         await refresh();status.textContent='Your acknowledgement identifies the saved project revision.';
       })));
       const details=node('details');
-      details.append(node('summary','Delivery receipt'),node('p','Manifest SHA-256 '+d.manifestSHA256));
+      details.append(node('summary','Delivery receipt'),node('p','Delivery reference '+d.id),
+        node('p','Manifest SHA-256 '+d.manifestSHA256));
       for (const f of d.files) details.append(node('p',f.name+' · offered '+f.sourceRevision+' · SHA-256 '+f.sha256));
       for (const f of d.acceptedFiles) details.append(node('p',f.name+' · accepted '+f.acceptedRevision));
       if (d.confirmedAt) details.append(node('p','Acknowledged '+d.confirmedAt+' · project '+d.reviewRevision+' · SHA-256 '+d.reviewSHA256));
