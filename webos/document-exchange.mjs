@@ -30,6 +30,20 @@ export async function offerRequestId(owner, recipient, label, revision, files) {
   return [hex.slice(0,8),hex.slice(8,12),hex.slice(12,16),hex.slice(16,20),hex.slice(20)].join('-');
 }
 
+export async function saveOriginalCopy(files, path, bytes, digest, signal) {
+  let receipt;
+  try {
+    receipt=await files.write(path,bytes,null,{signal});
+  } catch (error) {
+    if (error.status!==409) throw error;
+    // A previous attempt or another window may already have saved this copy.
+    const existing=await files.version(path,{signal});
+    if (existing.sha256!==digest) throw Error('A different file has that name. Choose another folder.');
+    return;
+  }
+  if (receipt.sha256!==digest) throw Error('Files could not confirm the original. Check the saved copy.');
+}
+
 export async function installExchange(studio, host, context, signal) {
   function current() {
     if (signal.aborted || !context.valid()) throw new DOMException('This account session ended.','AbortError');
@@ -163,6 +177,16 @@ export async function installExchange(studio, host, context, signal) {
       for (const [index,f] of d.files.entries()) {
         const row=node('li',f.name+' ('+f.size+' bytes) ');
         if (incoming && d.acceptedAt && f.attachmentKey) {
+          row.append(button('Save '+f.name+' to My files',()=>run(async()=>{
+            const folder=await pick({foldersOnly:true});
+            if (!folder) return;
+            current();
+            const path=(folder==='/' ? '' : folder.replace(/^\//,'')+'/')+f.name;
+            const data=await readOriginal(d,f,index+1);
+            await saveOriginalCopy(context.files,path,data,f.sha256,signal);
+            current();
+            status.textContent='Saved /'+path+' in My files.';
+          })));
           row.append(button('Download '+f.name,()=>run(async()=>{
             const data=await readOriginal(d,f,index+1);
             const url=URL.createObjectURL(new Blob([data],{type:'application/octet-stream'}));
