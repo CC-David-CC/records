@@ -262,6 +262,15 @@ def rehearse_catalog(sql,actor,denied,inbox,subjects,project,csv_bytes,pdf_bytes
         keys.append(key)
         entries.append(dict(id=attachment,name=name,type=media,size=len(body),path=path))
         edited['attachments'][path]={'type':media,'base64':b64encode(body).decode()}
+    # The receiving bookkeeper opens these exact bytes in Accounting.
+    book_name='Town repair.accountingbook'
+    book_bytes=json.dumps({'app':'accounting','version':1,'projectId':'town-repair','files':{},
+                           'backup':{'settings':{'currency':'EUR'},'collections':{}}}).encode()
+    book_id='att00000000000004'; book_key=book_id+'/'+book_name
+    if retire is None:
+        path='bases/'+edited['doc']['id']+'/files/'+book_key
+        entries.append(dict(id=book_id,name=book_name,type='application/octet-stream',size=len(book_bytes),path=path))
+        edited['attachments'][path]={'type':'application/octet-stream','base64':b64encode(book_bytes).decode()}
     rows[0]['c'][attachment_field]=entries
     digest=lambda body:hashlib.sha256(body).hexdigest()
 
@@ -293,6 +302,9 @@ def rehearse_catalog(sql,actor,denied,inbox,subjects,project,csv_bytes,pdf_bytes
         listed=[row[0] for row in sql('SELECT * FROM webos_records.list_project_originals(%s,%s,NULL)',
                                      (origin,base[2]))]
         assert set(keys).issubset(listed) and listed==sorted(set(listed))
+        if retire is None:
+            assert book_key in listed
+            book_offer=issue([book_key],request=uuid4())
         assert [row[0] for row in sql('SELECT * FROM webos_records.list_project_originals(%s,%s,%s)',
                                       (origin,base[2],keys[0]))]==[key for key in listed if key>keys[0]]
         denied('WF409',lambda:issue(['att00000000000009/unknown.pdf']))
@@ -322,6 +334,9 @@ def rehearse_catalog(sql,actor,denied,inbox,subjects,project,csv_bytes,pdf_bytes
         denied('42501',lambda:sql('SELECT * FROM webos_exchange.original'))
         denied('42501',lambda:sql('SELECT * FROM webos_exchange.payload_info'))
     with actor(recipient):
+        if retire is None:
+            accept(book_offer)
+            assert read(book_offer,1)==(book_name,digest(book_bytes),book_bytes)
         dest=save(destination,project)
         assert receipt['id'] in inbox()
         denied('WF409',lambda:acknowledge(receipt,dest[2]))

@@ -130,7 +130,7 @@ export async function installExchange(studio, host, context, signal) {
         renderSelection();
       }
       selectedRevision=project.revision;
-      if (!result.originals.length && !afterKey) options.append(node('p','Add CSV, TSV, PDF or image attachments to the project and save it first.'));
+      if (!result.originals.length && !afterKey) options.append(node('p','Attach a CSV, TSV, PDF, image or Accounting book to the project, then save it.'));
       for (const original of result.originals) options.append(button('Select '+original.name,()=>run(async()=>{
         if (files.length===16) throw Error('A delivery can contain up to sixteen originals.');
         if (files.some(f=>f.key===original.key)) return;
@@ -146,7 +146,7 @@ export async function installExchange(studio, host, context, signal) {
     }
     async function add() {
       if (files.length===16) throw Error('A delivery can contain up to sixteen files.');
-      const picked=await pick({extensions:['.csv','.tsv','.pdf','.png','.jpg','.jpeg','.webp']});
+      const picked=await pick({extensions:['.csv','.tsv','.pdf','.png','.jpg','.jpeg','.webp','.accountingbook']});
       if (!picked) return;
       const path=picked.replace(/^\//,'');
       if (files.some(f=>f.path===path)) return;
@@ -221,7 +221,7 @@ export async function installExchange(studio, host, context, signal) {
           const picked=await pick({foldersOnly:true});
           if (!picked) return;
           await request('receive-documents',{...selection,folder:picked.replace(/^\//,'')});
-          await refresh();status.textContent='Files accepted. Import the CSV or TSV in Records, save your project, then acknowledge it here.';
+          await refresh();status.textContent='Files accepted in My files. You can acknowledge them here with a saved Records project.';
         })));
       }
       if (incoming && d.acceptedAt && !d.confirmedAt) card.append(button('Acknowledge with saved project',()=>run(async()=>{
