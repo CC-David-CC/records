@@ -16,6 +16,8 @@ export function mount(host) {
     studio.ready.then(async () => {
       const context = await host.storage.workspaceFileContext();
       if (!context.valid() || controller.signal.aborted) return;
+      const {installMarketTrades} = await import('./market-trades.mjs');
+      installMarketTrades(studio,context,controller.signal,manifest.id);
       const {installProcurementTenders} = await import('./procurement-tenders.mjs');
       installProcurementTenders(studio,context,controller.signal,manifest.id);
       const {installCommunityPrograms} = await import('./community-programs.mjs');
