@@ -40,6 +40,14 @@ PROGRAM_FIELDS = {
 PROGRAM_READS = ('aid-list','aid-open','aid-tasks','aid-source-options','aid-allocation-options')
 PROGRAM_TEXT = {'title':160,'instructions':1000,'participant':120,'details':500,'reason':500,'findings':500}
 PROGRAM_ERRORS = {'CP403':web.HTTPForbidden,'CP409':web.HTTPConflict,'CP422':web.HTTPUnprocessableEntity}
+CREDENTIAL_FIELDS = {
+    'credential-list': ('after',),
+    'credential-submit': ('target', 'business', 'scope', 'kind', 'issuer', 'issued', 'expires', 'prior', 'path', 'proof'),
+    'credential-original': ('credential',),
+    'credential-contracts': ('credential', 'book', 'bookRevision'),
+    'credential-decide': ('credential', 'target', 'proof', 'approved', 'note', 'book', 'bookRevision', 'agreement'),
+}
+CREDENTIAL_WRITES = ('credential-submit', 'credential-decide')
 
 
 def read_native_project(db, names, item, ordinal):
@@ -128,6 +136,53 @@ def program_request(store, principal, request):
     return result
 
 
+def credential_value(request, field):
+    value = request[field]
+    if field in ('after','prior','book','bookRevision','agreement') and value is None:
+        return None
+    if field in ('after','target','business','scope','prior','credential','book'):
+        return UUID(identifier(value))
+    if field in ('proof','bookRevision'):
+        edition = revision(value)
+        if field == 'bookRevision' and not edition.startswith(identifier(request['book']) + '.'):
+            raise Denied('Choose the accepted Contracts edition')
+        return edition
+    if field in ('issued','expires') and isinstance(value,str) and re.fullmatch(r'\d{4}-\d{2}-\d{2}',value):
+        return date.fromisoformat(value)
+    if field == 'approved' and type(value) is bool:
+        return value
+    if field == 'path':
+        return list(parts(value))
+    if field == 'kind' and isinstance(value,str):
+        value = value.strip().lower()
+        if re.fullmatch(r'[a-z0-9][a-z0-9 -]{0,79}',value):
+            return value
+    if field == 'agreement' and isinstance(value,str) and re.fullmatch(r'[A-Za-z0-9_-]{1,64}',value):
+        return value
+    if field in ('issuer','note') and isinstance(value,str) and '\x00' not in value:
+        cleaned = value.strip()
+        if 1 <= len(cleaned) <= (120 if field == 'issuer' else 500):
+            return cleaned
+    raise Denied('Review the credential form')
+
+
+def credential_request(store, principal, request):
+    operation = request['operation']
+    fields = CREDENTIAL_FIELDS[operation]
+    exact(request, ('resource','operation',*fields))
+    args = tuple(credential_value(request,field) for field in fields)
+    statement = 'SELECT webos_records.' + operation.replace('-','_') + '(' + ','.join('%s' for _ in fields) + ')'
+    transaction = store.mutation if operation in CREDENTIAL_WRITES else store.tree
+    try:
+        with transaction(principal) as db:
+            result, = db.execute(statement,args).fetchone()
+    except psycopg.Error as error:
+        if error.sqlstate == 'WC422':
+            raise web.HTTPUnprocessableEntity(text=error.diag.message_primary) from error
+        raise
+    return result
+
+
 def project_request(store,principal,request):
     op = request['operation']
     exact(request, ('operation','resource',*PROJECT_FIELDS[op]))
@@ -168,6 +223,8 @@ def dispatch(store, principal, request):
         return project_request(store,principal,request)
     if operation in PROGRAM_FIELDS:
         return program_request(store,principal,request)
+    if operation in CREDENTIAL_FIELDS:
+        return credential_request(store,principal,request)
     if operation not in EXCHANGE_FIELDS:
         raise Denied('Unknown Records command')
     exact(request, ('operation','resource',*EXCHANGE_FIELDS[operation]))

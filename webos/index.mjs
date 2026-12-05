@@ -18,6 +18,8 @@ export function mount(host) {
       if (!context.valid() || controller.signal.aborted) return;
       const {installCommunityPrograms} = await import('./community-programs.mjs');
       installCommunityPrograms(studio,context,controller.signal,host);
+      const {installWorkerCredentials} = await import('./native/worker-credentials.mjs');
+      installWorkerCredentials(studio,context,controller.signal,host);
       const {installExchange} = await import('./native/document-exchange.mjs');
       const {installTeamProjects} = await import('./team-projects.mjs');
       await Promise.all([installExchange(studio,host,context,controller.signal),
