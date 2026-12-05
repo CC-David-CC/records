@@ -20,6 +20,8 @@ export function mount(host) {
       installMarketTrades(studio,context,controller.signal,manifest.id);
       const {installProcurementTenders} = await import('./procurement-tenders.mjs');
       installProcurementTenders(studio,context,controller.signal,manifest.id);
+      const {installConcessionRoyalties} = await import('./concession-royalties.mjs');
+      installConcessionRoyalties(studio,context,controller.signal,manifest.id);
       const {installCommunityPrograms} = await import('./community-programs.mjs');
       installCommunityPrograms(studio,context,controller.signal,host);
       const {installWorkerCredentials} = await import('./native/worker-credentials.mjs');
