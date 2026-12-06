@@ -22,6 +22,8 @@ export function mount(host) {
       installProcurementTenders(studio,context,controller.signal,manifest.id);
       const {installConcessionRoyalties} = await import('./concession-royalties.mjs');
       installConcessionRoyalties(studio,context,controller.signal,manifest.id);
+      const {installOutsideExchange} = await import('./outside-exchange.mjs');
+      installOutsideExchange(studio,context,controller.signal,manifest.id);
       const {installRestrictedGrants} = await import('./restricted-grants.mjs');
       installRestrictedGrants(studio,context,controller.signal,manifest.id);
       const {installCommunityPrograms} = await import('./community-programs.mjs');
