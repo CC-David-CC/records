@@ -130,7 +130,7 @@ export async function installExchange(studio, host, context, signal) {
         renderSelection();
       }
       selectedRevision=project.revision;
-      if (!result.originals.length && !afterKey) options.append(node('p','Attach a CSV, TSV, PDF, image or Accounting book to the project, then save it.'));
+      if (!result.originals.length && !afterKey) options.append(node('p','Attach a document, image or saved Accounting, Inventory or Point of Sale project, then save it.'));
       for (const original of result.originals) options.append(button('Select '+original.name,()=>run(async()=>{
         if (files.length===16) throw Error('A delivery can contain up to sixteen originals.');
         if (files.some(f=>f.key===original.key)) return;
@@ -146,7 +146,8 @@ export async function installExchange(studio, host, context, signal) {
     }
     async function add() {
       if (files.length===16) throw Error('A delivery can contain up to sixteen files.');
-      const picked=await pick({extensions:['.csv','.tsv','.pdf','.png','.jpg','.jpeg','.webp','.accountingbook']});
+      const picked=await pick({extensions:['.csv','.tsv','.txt','.pdf','.png','.jpg','.jpeg','.webp',
+        '.accountingbook','.stockroom','.posregister']});
       if (!picked) return;
       const path=picked.replace(/^\//,'');
       if (files.some(f=>f.path===path)) return;
