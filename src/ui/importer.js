@@ -344,19 +344,19 @@ export function decodeText(buffer) {
  * The import flow. mode: 'base' (new base), 'table' (new table in a base) or
  * 'append' (rows into table). onDone receives { name, plan, doc?, records?, mapping? }.
  */
-export async function importFileDialog({ onDone, mode = 'base', base = null, table = null, file = null, targets = null }) {
+export async function importFileDialog({ onDone, onClose, onReadError = message => toast(message, { error: true }), mode = 'base', base = null, table = null, file = null, targets = null }) {
   file = file || (await pickFile());
   if (!file) return;
   let text;
   try {
     text = decodeText(await file.arrayBuffer());
   } catch {
-    toast('Could not read that file.', { error: true });
+    onReadError('Could not read that file.');
     return;
   }
   const rows = parseCSV(text);
   if (!rows.length) {
-    toast('That file has no rows.', { error: true });
+    onReadError('That file has no rows.');
     return;
   }
   const baseName = file.name.replace(/\.(csv|tsv|txt)$/i, '') || 'Imported';
@@ -487,6 +487,7 @@ export async function importFileDialog({ onDone, mode = 'base', base = null, tab
   });
   importAction = {
     label: 'Import',
+    value: true,
     primary: true,
     onClick: async () => {
       plan.name = nameInput.value.trim() || baseName;
@@ -501,7 +502,8 @@ export async function importFileDialog({ onDone, mode = 'base', base = null, tab
     },
   };
   renderCols();
-  openDialog({
+  return openDialog({
+    onClose,
     title: targets ? 'Import CSV or TSV' : mode === 'append' ? `Import into ${table.name}` : mode === 'table' ? 'Import a table' : 'Import a spreadsheet',
     className: 'wide',
     body: h(

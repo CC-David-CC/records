@@ -64,9 +64,15 @@ window.webosProject = {
   },
   async import_file(name, bytes) {
     const editorPage = page;
-    await importFileDialog({
+    // The desktop releases the iframe for review before waiting for a result.
+    let finish, checkSession;
+    const outcome = new Promise(resolve => { finish = resolve; });
+    const dialog = await importFileDialog({
+      onReadError(message) { throw Error(message); },
+      onClose(result) { finish(result === true); },
       file: new File([bytes], name), mode: 'table', base: editorPage.base, targets: editorPage.base.tableList(),
       onDone: (imported) => {
+        checkSession?.();
         if (page !== editorPage) throw new Error('The open project changed.');
         if (imported.table) {
           editorPage.applyTableImport(imported);
@@ -76,7 +82,10 @@ window.webosProject = {
         }
       },
     });
-    return true;
+    return {
+      reviewImport(check) { checkSession = check; return outcome; },
+      cancelImport() { dialog.close(); },
+    };
   },
   take_file_request() { const next = request; request = null; return next; },
 };
